@@ -1,0 +1,9 @@
+schema = 1
+backend = "go"
+source = "native"
+
+[artifact]
+name = "proxy"
+
+[go]
+package = "."

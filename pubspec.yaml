@@ -1,0 +1,53 @@
+name: mitm
+description: Shared HTTP MITM proxy runtime for ForceNet apps.
+version: 0.0.1
+homepage: https://github.com/kwikwicommon/mitm
+publish_to: none
+
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '>=3.38.0'
+
+dependencies:
+  flutter_native_build:
+    version: ^0.2.0
+    git:
+      url: https://github.com/kwikwicommon/flutter_native_build.git
+  debug_logger:
+    git:
+      url: https://github.com/kwikwicommon/debug_logger.git
+      ref: main
+  flutter:
+    sdk: flutter
+  ffi: ^2.1.4
+  meta: ^1.16.0
+  uni_ai_base:
+    git:
+      url: https://github.com/kwikwicommon/uni_ai_base.git
+  path: ^1.8.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^2.0.0
+  ffigen: ^21.0.0
+
+ffigen:
+  name: 'ProxyBindings'
+  description: 'Bindings for proxy plugin'
+  output: 'lib/src/proxy_bindings.dart'
+  headers:
+    entry-points:
+      - 'native/libproxy.h'
+    include-directives:
+      - 'native/**'
+  compiler-opts:
+    - '-I./native'
+  use-supported-typedefs: true
+  preamble: |
+    // ignore_for_file: non_constant_identifier_names
+    // ignore_for_file: unused_element
+    // ignore_for_file: unused_field
+    // ignore_for_file: unused_import
+    // ignore_for_file: unused_local_variable
+    // ignore_for_file: unused_shown_name 

@@ -1,0 +1,916 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	webSocketDirectionClientToServer = "client_to_server"
+	webSocketDirectionServerToClient = "server_to_client"
+)
+
+var (
+	webSocketFrameRules   []WebSocketFrameRule
+	webSocketFrameRulesMu sync.RWMutex
+	webSocketConnections  sync.Map
+)
+
+type WebSocketFrameRule struct {
+	ID          string `json:"id,omitempty"`
+	Direction   string `json:"direction,omitempty"`
+	Opcode      *int   `json:"opcode,omitempty"`
+	Pattern     string `json:"pattern,omitempty"`
+	UseRegex    bool   `json:"useRegex,omitempty"`
+	Replacement string `json:"replacement,omitempty"`
+	Drop        bool   `json:"drop,omitempty"`
+}
+
+type webSocketFrame struct {
+	fin     bool
+	rsv     byte
+	opcode  byte
+	masked  bool
+	maskKey [4]byte
+	payload []byte
+}
+
+type WebSocketFrameData struct {
+	MessageID     int64     `json:"messageId"`
+	RequestID     int64     `json:"requestId"`
+	Timestamp     time.Time `json:"timestamp"`
+	Direction     string    `json:"direction"`
+	Opcode        int       `json:"opcode"`
+	OpcodeName    string    `json:"opcodeName"`
+	Fin           bool      `json:"fin"`
+	Masked        bool      `json:"masked"`
+	Size          int       `json:"size"`
+	PayloadBase64 string    `json:"payloadBase64,omitempty"`
+	Text          string    `json:"text,omitempty"`
+	Dropped       bool      `json:"dropped"`
+	Injected      bool      `json:"injected,omitempty"`
+}
+
+type webSocketFramePolicyState struct {
+	frameCount        int
+	payloadBytes      int64
+	fragmentedMessage bool
+}
+
+type webSocketConnectionHandle struct {
+	requestID       int64
+	host            string
+	clientWriter    net.Conn
+	upstreamWriter  net.Conn
+	clientWriteMu   sync.Mutex
+	upstreamWriteMu sync.Mutex
+}
+
+func SetWebSocketFrameRules(rulesJSON string) error {
+	if strings.TrimSpace(rulesJSON) == "" {
+		webSocketFrameRulesMu.Lock()
+		webSocketFrameRules = nil
+		webSocketFrameRulesMu.Unlock()
+		return nil
+	}
+
+	var rules []WebSocketFrameRule
+	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
+		return err
+	}
+
+	webSocketFrameRulesMu.Lock()
+	webSocketFrameRules = rules
+	webSocketFrameRulesMu.Unlock()
+	log.Printf("[PROXY] loaded %d WebSocket frame rule(s)", len(rules))
+	return nil
+}
+
+func (g *runtimeGateway) serveWebSocketUpgrade(
+	conn net.Conn,
+	reader *bufio.Reader,
+	req *http.Request,
+	targetAddress string,
+	scheme string,
+) error {
+	connectionHost := targetAddress
+	trace := newTrafficPolicyTrace()
+	if err := applyRequestThrottleWithContext(req.Context(), estimateWebSocketHandshakeSize(req), trace, connectionHost); err != nil {
+		return err
+	}
+
+	upstreamReq := buildWebSocketUpstreamRequest(req, targetAddress, scheme)
+	upstreamReq = applyReverseProxyRule(upstreamReq)
+	targetAddress = targetAddressFromRequest(upstreamReq)
+	targetScheme := upstreamReq.URL.Scheme
+	if targetScheme == "" {
+		targetScheme = scheme
+	}
+
+	upstreamConn, tlsState, err := dialWebSocketTarget(req, targetAddress, targetScheme, trace)
+	if err != nil {
+		return err
+	}
+	if err := upstreamReq.Write(upstreamConn); err != nil {
+		_ = upstreamConn.Close()
+		return err
+	}
+
+	upstreamReader := bufio.NewReader(upstreamConn)
+	response, err := http.ReadResponse(upstreamReader, upstreamReq)
+	if err != nil {
+		_ = upstreamConn.Close()
+		return err
+	}
+
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		response.Header.Del("Sec-WebSocket-Extensions")
+		if response.Proto != "" {
+			response.Header.Set(forcesniffUpstreamProtocolHeader, response.Proto)
+		}
+		if tlsState != nil {
+			if encoded := encodeTLSInfoMetadata(extractTLSInfo(tlsState)); encoded != "" {
+				response.Header.Set(forcesniffUpstreamTLSInfoHeader, encoded)
+			}
+		}
+	}
+	setResponseTrafficPolicyHeader(response.Header, trace)
+
+	writer := bufio.NewWriter(conn)
+	if err := response.Write(writer); err != nil {
+		_ = response.Body.Close()
+		_ = upstreamConn.Close()
+		return err
+	}
+	if err := writer.Flush(); err != nil {
+		_ = response.Body.Close()
+		_ = upstreamConn.Close()
+		return err
+	}
+	_ = response.Body.Close()
+
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		_ = upstreamConn.Close()
+		return nil
+	}
+	requestID := requestIDFromHeader(req.Header.Get(forcesniffRequestIDHeader))
+
+	clientReadConn := &bufferedConn{
+		Conn:   conn,
+		reader: reader,
+	}
+	upstreamReadConn := &bufferedConn{
+		Conn:   upstreamConn,
+		reader: upstreamReader,
+	}
+
+	return proxyWebSocketFrames(requestID, clientReadConn, conn, upstreamReadConn, upstreamConn, connectionHost)
+}
+
+func proxyWebSocketFrames(
+	requestID int64,
+	clientReader net.Conn,
+	clientWriter net.Conn,
+	upstreamReader net.Conn,
+	upstreamWriter net.Conn,
+	host string,
+) error {
+	errChan := make(chan error, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handle := &webSocketConnectionHandle{
+		requestID:      requestID,
+		host:           host,
+		clientWriter:   clientWriter,
+		upstreamWriter: upstreamWriter,
+	}
+	if requestID != 0 {
+		webSocketConnections.Store(requestID, handle)
+		defer webSocketConnections.Delete(requestID)
+	}
+
+	go func() {
+		errChan <- forwardWebSocketFrames(
+			ctx,
+			clientReader,
+			upstreamWriter,
+			requestID,
+			webSocketDirectionClientToServer,
+			true,
+			&handle.upstreamWriteMu,
+			host,
+		)
+	}()
+	go func() {
+		errChan <- forwardWebSocketFrames(
+			ctx,
+			upstreamReader,
+			clientWriter,
+			requestID,
+			webSocketDirectionServerToClient,
+			false,
+			&handle.clientWriteMu,
+			host,
+		)
+	}()
+
+	err := <-errChan
+	cancel()
+	_ = clientWriter.Close()
+	_ = upstreamWriter.Close()
+	secondErr := <-errChan
+	if err == nil {
+		err = secondErr
+	}
+	return err
+}
+
+func forwardWebSocketFrames(
+	ctx context.Context,
+	reader net.Conn,
+	writer net.Conn,
+	requestID int64,
+	direction string,
+	maskOutgoing bool,
+	writeMu *sync.Mutex,
+	host string,
+) error {
+	policyState := &webSocketFramePolicyState{}
+	for {
+		frame, err := readWebSocketFrame(reader)
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+
+		if err := policyState.validateAndRecordFrame(direction, frame); err != nil {
+			log.Printf("[PROXY] closing WebSocket proxy for %s: %v", direction, err)
+			return err
+		}
+		dropFrame, applyErr := applyWebSocketFrameRules(direction, &frame)
+		if applyErr != nil {
+			return applyErr
+		}
+		if dropFrame {
+			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false)
+			continue
+		}
+		if err := applyWebSocketThrottleWithContext(ctx, direction, len(frame.payload), host); err != nil {
+			if errors.Is(err, errThrottlePacketLoss) {
+				emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false)
+				continue
+			}
+			return err
+		}
+
+		action := emitWebSocketFrame(
+			nextNativeStreamMessageID(),
+			requestID,
+			direction,
+			frame,
+			false,
+			false,
+			isWebSocketDataOpcode(frame.opcode),
+		)
+		switch action.Type {
+		case "drop":
+			if isWebSocketControlOpcode(frame.opcode) {
+				if err := writeWebSocketFrameLocked(writer, writeMu, frame, maskOutgoing); err != nil {
+					return err
+				}
+				if frame.opcode == 0x8 {
+					return nil
+				}
+				continue
+			}
+			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false)
+			continue
+		case "modify":
+			if !isWebSocketDataOpcode(frame.opcode) {
+				break
+			}
+			modifiedPayload := resolveActionBody(action)
+			if len(modifiedPayload) > maxWebSocketFramePayloadBytes {
+				return fmt.Errorf(
+					"modified WebSocket frame payload %d exceeds %d bytes",
+					len(modifiedPayload),
+					maxWebSocketFramePayloadBytes,
+				)
+			}
+			frame.payload = modifiedPayload
+		}
+		if err := writeWebSocketFrameLocked(writer, writeMu, frame, maskOutgoing); err != nil {
+			return err
+		}
+		if frame.opcode == 0x8 {
+			return nil
+		}
+	}
+}
+
+func SendWebSocketMessage(requestID int64, direction string, opcode int, payloadBase64 string) bool {
+	value, ok := webSocketConnections.Load(requestID)
+	if !ok {
+		return false
+	}
+	handle, ok := value.(*webSocketConnectionHandle)
+	if !ok {
+		return false
+	}
+
+	payload, err := base64.StdEncoding.DecodeString(payloadBase64)
+	if err != nil {
+		log.Printf("[PROXY] failed to decode WebSocket console payload: %v", err)
+		return false
+	}
+	if len(payload) > maxWebSocketFramePayloadBytes {
+		log.Printf(
+			"[PROXY] rejected WebSocket console payload %d bytes above %d byte limit",
+			len(payload),
+			maxWebSocketFramePayloadBytes,
+		)
+		return false
+	}
+
+	if direction == "" {
+		direction = webSocketDirectionClientToServer
+	}
+	if direction != webSocketDirectionClientToServer && direction != webSocketDirectionServerToClient {
+		return false
+	}
+	if opcode < 0 || opcode > 0xF || !isWebSocketInjectableOpcode(byte(opcode)) {
+		return false
+	}
+	if !isValidWebSocketInjectablePayload(byte(opcode), payload) {
+		return false
+	}
+	frame := webSocketFrame{
+		fin:     true,
+		opcode:  byte(opcode),
+		masked:  direction == webSocketDirectionClientToServer,
+		payload: payload,
+	}
+
+	if err := applyWebSocketThrottle(direction, len(frame.payload), handle.host); err != nil {
+		if errors.Is(err, errThrottlePacketLoss) {
+			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, true, false)
+			return true
+		}
+		log.Printf("[PROXY] failed to apply WebSocket console throttle: %v", err)
+		return false
+	}
+
+	switch direction {
+	case webSocketDirectionClientToServer:
+		if err := writeWebSocketFrameLocked(handle.upstreamWriter, &handle.upstreamWriteMu, frame, true); err != nil {
+			log.Printf("[PROXY] failed to inject WebSocket client frame: %v", err)
+			return false
+		}
+	case webSocketDirectionServerToClient:
+		if err := writeWebSocketFrameLocked(handle.clientWriter, &handle.clientWriteMu, frame, false); err != nil {
+			log.Printf("[PROXY] failed to inject WebSocket server frame: %v", err)
+			return false
+		}
+	}
+
+	emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, false, true, false)
+	return true
+}
+
+func applyWebSocketFrameRules(direction string, frame *webSocketFrame) (bool, error) {
+	if frame == nil || !isWebSocketDataOpcode(frame.opcode) {
+		return false, nil
+	}
+
+	webSocketFrameRulesMu.RLock()
+	rules := append([]WebSocketFrameRule(nil), webSocketFrameRules...)
+	webSocketFrameRulesMu.RUnlock()
+
+	if len(rules) == 0 {
+		return false, nil
+	}
+
+	for _, rule := range rules {
+		if !matchesWebSocketDirection(rule.Direction, direction) {
+			continue
+		}
+		if rule.Opcode != nil && byte(*rule.Opcode) != frame.opcode {
+			continue
+		}
+
+		payloadText := string(frame.payload)
+		matched, rewritten, err := evaluateWebSocketRule(rule, payloadText)
+		if err != nil {
+			return false, err
+		}
+		if !matched {
+			continue
+		}
+		if rule.Drop {
+			log.Printf("[PROXY] dropped WebSocket frame by rule %s (%s)", rule.ID, direction)
+			return true, nil
+		}
+		if rewritten != payloadText {
+			frame.payload = []byte(rewritten)
+			log.Printf("[PROXY] rewrote WebSocket frame by rule %s (%s)", rule.ID, direction)
+		}
+	}
+
+	return false, nil
+}
+
+func (s *webSocketFramePolicyState) validateAndRecordFrame(direction string, frame webSocketFrame) error {
+	if err := validateWebSocketFrameDirection(direction, frame); err != nil {
+		return err
+	}
+	if err := s.validateFragmentSequence(frame); err != nil {
+		return err
+	}
+	if len(frame.payload) > maxWebSocketFramePayloadBytes {
+		return fmt.Errorf(
+			"WebSocket frame payload %d exceeds %d bytes",
+			len(frame.payload),
+			maxWebSocketFramePayloadBytes,
+		)
+	}
+	s.frameCount++
+	if s.frameCount > maxWebSocketSessionFrameCount {
+		return fmt.Errorf(
+			"WebSocket session frame count %d exceeds %d",
+			s.frameCount,
+			maxWebSocketSessionFrameCount,
+		)
+	}
+	s.payloadBytes += int64(len(frame.payload))
+	if s.payloadBytes > maxWebSocketSessionPayloadBytes {
+		return fmt.Errorf(
+			"WebSocket session payload %d exceeds %d bytes",
+			s.payloadBytes,
+			maxWebSocketSessionPayloadBytes,
+		)
+	}
+	return nil
+}
+
+func validateWebSocketFrameDirection(direction string, frame webSocketFrame) error {
+	switch direction {
+	case webSocketDirectionClientToServer:
+		if !frame.masked {
+			return fmt.Errorf("client WebSocket frame is not masked")
+		}
+	case webSocketDirectionServerToClient:
+		if frame.masked {
+			return fmt.Errorf("server WebSocket frame is masked")
+		}
+	}
+	return nil
+}
+
+func (s *webSocketFramePolicyState) validateFragmentSequence(frame webSocketFrame) error {
+	if isWebSocketControlOpcode(frame.opcode) {
+		return nil
+	}
+	switch frame.opcode {
+	case 0x0:
+		if !s.fragmentedMessage {
+			return fmt.Errorf("WebSocket continuation frame without fragmented message")
+		}
+		if frame.fin {
+			s.fragmentedMessage = false
+		}
+	case 0x1, 0x2:
+		if s.fragmentedMessage {
+			return fmt.Errorf("WebSocket data frame started before fragmented message completed")
+		}
+		if !frame.fin {
+			s.fragmentedMessage = true
+		}
+	}
+	return nil
+}
+
+func matchesWebSocketDirection(expected string, actual string) bool {
+	switch strings.TrimSpace(strings.ToLower(expected)) {
+	case "", "any":
+		return true
+	case webSocketDirectionClientToServer:
+		return actual == webSocketDirectionClientToServer
+	case webSocketDirectionServerToClient:
+		return actual == webSocketDirectionServerToClient
+	default:
+		return false
+	}
+}
+
+func evaluateWebSocketRule(rule WebSocketFrameRule, payload string) (bool, string, error) {
+	if rule.Pattern == "" {
+		return true, payload, nil
+	}
+
+	if rule.UseRegex {
+		compiled, err := regexp.Compile(rule.Pattern)
+		if err != nil {
+			return false, "", fmt.Errorf("invalid WebSocket frame regex %q: %w", rule.Pattern, err)
+		}
+		if !compiled.MatchString(payload) {
+			return false, payload, nil
+		}
+		if rule.Drop {
+			return true, payload, nil
+		}
+		return true, compiled.ReplaceAllString(payload, rule.Replacement), nil
+	}
+
+	if !strings.Contains(payload, rule.Pattern) {
+		return false, payload, nil
+	}
+	if rule.Drop {
+		return true, payload, nil
+	}
+	return true, strings.ReplaceAll(payload, rule.Pattern, rule.Replacement), nil
+}
+
+func buildWebSocketUpstreamRequest(req *http.Request, targetAddress string, scheme string) *http.Request {
+	upstreamPath := "/"
+	rawPath := ""
+	rawQuery := ""
+	if req.URL != nil {
+		if req.URL.Path != "" {
+			upstreamPath = req.URL.Path
+		}
+		rawPath = req.URL.RawPath
+		rawQuery = req.URL.RawQuery
+	}
+
+	cloned := req.Clone(req.Context())
+	cloned.URL = &url.URL{
+		Scheme:   scheme,
+		Host:     targetAddress,
+		Path:     upstreamPath,
+		RawPath:  rawPath,
+		RawQuery: rawQuery,
+	}
+	cloned.RequestURI = ""
+	cloned.Host = targetAddress
+	cloned.Header = req.Header.Clone()
+	cloned.Header.Del("Proxy-Connection")
+	cloned.Header.Del("Proxy-Authenticate")
+	cloned.Header.Del("Proxy-Authorization")
+	cloned.Header.Del("Sec-WebSocket-Extensions")
+	stripForceSniffRequestHeaders(cloned.Header)
+	cloned.Body = nil
+	cloned.ContentLength = 0
+	return cloned
+}
+
+func requestIDFromHeader(value string) int64 {
+	requestID, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return requestID
+}
+
+func emitWebSocketFrame(
+	messageID int64,
+	requestID int64,
+	direction string,
+	frame webSocketFrame,
+	dropped bool,
+	injected bool,
+	allowInterception bool,
+) Action {
+	if requestID == 0 || !hasDartCallback() {
+		return Action{Type: "continue"}
+	}
+
+	data := WebSocketFrameData{
+		MessageID:     messageID,
+		RequestID:     requestID,
+		Timestamp:     time.Now(),
+		Direction:     direction,
+		Opcode:        int(frame.opcode),
+		OpcodeName:    webSocketOpcodeName(frame.opcode),
+		Fin:           frame.fin,
+		Masked:        frame.masked,
+		Size:          len(frame.payload),
+		PayloadBase64: base64.StdEncoding.EncodeToString(frame.payload),
+		Dropped:       dropped,
+		Injected:      injected,
+	}
+	if utf8.Valid(frame.payload) {
+		data.Text = string(frame.payload)
+	}
+
+	jsonBytes, err := json.Marshal(data)
+	if err != nil {
+		log.Printf("[PROXY] failed to encode WebSocket frame: %v", err)
+		return Action{Type: "continue"}
+	}
+	if !allowInterception || !isRequestInterceptionEnabled() || dropped {
+		dispatchDartCallback(messageID, "websocket_frame", string(jsonBytes))
+		return Action{Type: "continue"}
+	}
+
+	ch := make(chan Action, 1)
+	pendingRequests.Store(messageID, ch)
+	if !dispatchDartCallback(messageID, "websocket_frame", string(jsonBytes)) {
+		pendingRequests.Delete(messageID)
+		return Action{Type: "continue"}
+	}
+	return waitForPendingAction(messageID, ch, "WebSocket frame")
+}
+
+func webSocketOpcodeName(opcode byte) string {
+	switch opcode {
+	case 0x0:
+		return "continuation"
+	case 0x1:
+		return "text"
+	case 0x2:
+		return "binary"
+	case 0x8:
+		return "close"
+	case 0x9:
+		return "ping"
+	case 0xA:
+		return "pong"
+	default:
+		return "reserved"
+	}
+}
+
+func dialWebSocketTarget(
+	req *http.Request,
+	targetAddress string,
+	scheme string,
+	trace *TrafficPolicyTrace,
+) (net.Conn, *tls.ConnectionState, error) {
+	if usesDirectConnectDial() {
+		trafficPolicyEngine.ResolveDialAddress(targetAddress, trace)
+	}
+	baseConn, err := dialConnectTarget(req.Context(), targetAddress)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if !isSecureWebSocketScheme(scheme) {
+		return baseConn, nil, nil
+	}
+
+	clientCertificate, err := resolveClientCertificate(serverNameForAddress(targetAddress))
+	if err != nil {
+		_ = baseConn.Close()
+		return nil, nil, err
+	}
+	tlsConn := tls.Client(baseConn, &tls.Config{
+		ServerName:         serverNameForAddress(targetAddress),
+		InsecureSkipVerify: false,
+		MinVersion:         tls.VersionTLS12,
+		NextProtos:         []string{"http/1.1"},
+		Certificates:       nonNilCertificates(clientCertificate),
+	})
+	dialCtx, cancel := contextWithDefaultTimeout(req.Context(), runtimeGatewayDialTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+		_ = baseConn.Close()
+		return nil, nil, err
+	}
+	state := tlsConn.ConnectionState()
+	return tlsConn, &state, nil
+}
+
+func estimateWebSocketHandshakeSize(req *http.Request) int {
+	if req == nil {
+		return 0
+	}
+	requestURI := "/"
+	if req.URL != nil && req.URL.RequestURI() != "" {
+		requestURI = req.URL.RequestURI()
+	}
+	size := len(req.Method) + 1 + len(requestURI) + 1 + len(req.Proto) + 2
+	for name, values := range req.Header {
+		for _, value := range values {
+			size += len(name) + len(value) + 4
+		}
+	}
+	return size + 2
+}
+
+func usesDirectConnectDial() bool {
+	upstreamProxyMutex.RLock()
+	defer upstreamProxyMutex.RUnlock()
+	return strings.TrimSpace(upstreamProxyURL) == ""
+}
+
+func isSecureWebSocketScheme(scheme string) bool {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "https", "wss":
+		return true
+	default:
+		return false
+	}
+}
+
+func serverNameForAddress(address string) string {
+	host, _, err := net.SplitHostPort(address)
+	if err == nil {
+		return host
+	}
+	return address
+}
+
+func readWebSocketFrame(reader io.Reader) (webSocketFrame, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return webSocketFrame{}, err
+	}
+
+	frame := webSocketFrame{
+		fin:    header[0]&0x80 != 0,
+		rsv:    header[0] & 0x70,
+		opcode: header[0] & 0x0f,
+		masked: header[1]&0x80 != 0,
+	}
+
+	payloadLength := uint64(header[1] & 0x7f)
+	switch payloadLength {
+	case 126:
+		var extended uint16
+		if err := binary.Read(reader, binary.BigEndian, &extended); err != nil {
+			return webSocketFrame{}, err
+		}
+		payloadLength = uint64(extended)
+		if payloadLength < 126 {
+			return webSocketFrame{}, fmt.Errorf("WebSocket frame uses non-minimal 16-bit payload length")
+		}
+	case 127:
+		var extended uint64
+		if err := binary.Read(reader, binary.BigEndian, &extended); err != nil {
+			return webSocketFrame{}, err
+		}
+		payloadLength = extended
+		if payloadLength < 0x10000 {
+			return webSocketFrame{}, fmt.Errorf("WebSocket frame uses non-minimal 64-bit payload length")
+		}
+		if payloadLength&(1<<63) != 0 {
+			return webSocketFrame{}, fmt.Errorf("WebSocket frame payload length uses reserved high bit")
+		}
+	}
+	if err := validateWebSocketFrameHeader(frame, payloadLength); err != nil {
+		return webSocketFrame{}, err
+	}
+	if payloadLength > maxWebSocketFramePayloadBytes {
+		return webSocketFrame{}, fmt.Errorf(
+			"WebSocket frame payload %d exceeds %d bytes",
+			payloadLength,
+			maxWebSocketFramePayloadBytes,
+		)
+	}
+
+	if frame.masked {
+		if _, err := io.ReadFull(reader, frame.maskKey[:]); err != nil {
+			return webSocketFrame{}, err
+		}
+	}
+
+	frame.payload = make([]byte, payloadLength)
+	if _, err := io.ReadFull(reader, frame.payload); err != nil {
+		return webSocketFrame{}, err
+	}
+	if frame.masked {
+		applyWebSocketMask(frame.payload, frame.maskKey)
+	}
+	return frame, nil
+}
+
+func writeWebSocketFrame(writer io.Writer, frame webSocketFrame, mask bool) error {
+	firstByte := frame.rsv | (frame.opcode & 0x0f)
+	if frame.fin {
+		firstByte |= 0x80
+	}
+
+	payload := append([]byte(nil), frame.payload...)
+	secondByte := byte(0)
+	if mask {
+		secondByte |= 0x80
+	}
+
+	length := len(payload)
+	switch {
+	case length < 126:
+		if _, err := writer.Write([]byte{firstByte, secondByte | byte(length)}); err != nil {
+			return err
+		}
+	case length <= 0xffff:
+		if _, err := writer.Write([]byte{firstByte, secondByte | 126}); err != nil {
+			return err
+		}
+		if err := binary.Write(writer, binary.BigEndian, uint16(length)); err != nil {
+			return err
+		}
+	default:
+		if _, err := writer.Write([]byte{firstByte, secondByte | 127}); err != nil {
+			return err
+		}
+		if err := binary.Write(writer, binary.BigEndian, uint64(length)); err != nil {
+			return err
+		}
+	}
+
+	if mask {
+		maskKey := frame.maskKey
+		if maskKey == [4]byte{} {
+			if _, err := rand.Read(maskKey[:]); err != nil {
+				return err
+			}
+		}
+		if _, err := writer.Write(maskKey[:]); err != nil {
+			return err
+		}
+		applyWebSocketMask(payload, maskKey)
+	}
+
+	_, err := writer.Write(payload)
+	return err
+}
+
+func writeWebSocketFrameLocked(writer io.Writer, writeMu *sync.Mutex, frame webSocketFrame, mask bool) error {
+	if writeMu == nil {
+		return writeWebSocketFrame(writer, frame, mask)
+	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	return writeWebSocketFrame(writer, frame, mask)
+}
+
+func applyWebSocketMask(payload []byte, maskKey [4]byte) {
+	for index := range payload {
+		payload[index] ^= maskKey[index%4]
+	}
+}
+
+func validateWebSocketFrameHeader(frame webSocketFrame, payloadLength uint64) error {
+	if frame.rsv != 0 {
+		return fmt.Errorf("WebSocket frame uses unsupported RSV bits")
+	}
+	switch {
+	case isWebSocketDataOpcode(frame.opcode):
+		return nil
+	case isWebSocketControlOpcode(frame.opcode):
+		if !frame.fin {
+			return fmt.Errorf("WebSocket control frame is fragmented")
+		}
+		if payloadLength > 125 {
+			return fmt.Errorf("WebSocket control frame payload %d exceeds 125 bytes", payloadLength)
+		}
+		if frame.opcode == 0x8 && payloadLength == 1 {
+			return fmt.Errorf("WebSocket close frame payload is incomplete")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported WebSocket opcode 0x%x", frame.opcode)
+	}
+}
+
+func isWebSocketDataOpcode(opcode byte) bool {
+	return opcode == 0x0 || opcode == 0x1 || opcode == 0x2
+}
+
+func isWebSocketControlOpcode(opcode byte) bool {
+	return opcode == 0x8 || opcode == 0x9 || opcode == 0xA
+}
+
+func isWebSocketInjectableOpcode(opcode byte) bool {
+	return opcode == 0x1 || opcode == 0x2 || opcode == 0x8 || opcode == 0x9 || opcode == 0xA
+}
+
+func isValidWebSocketInjectablePayload(opcode byte, payload []byte) bool {
+	if !isWebSocketControlOpcode(opcode) {
+		return true
+	}
+	if len(payload) > 125 {
+		return false
+	}
+	return opcode != 0x8 || len(payload) != 1
+}

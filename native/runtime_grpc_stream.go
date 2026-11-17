@@ -1,0 +1,191 @@
+package main
+
+import (
+	"encoding/binary"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lqqyt2423/go-mitmproxy/proxy"
+)
+
+func (a *ForceSniffAddon) Requestheaders(f *proxy.Flow) {
+	if f.Request == nil || !isStreamingGRPCHeader(f.Request.Header) {
+		return
+	}
+	f.Stream = true
+	a.Request(f)
+}
+
+func (a *ForceSniffAddon) Responseheaders(f *proxy.Flow) {
+	if f.Response != nil && (isStreamingGRPCHeader(f.Response.Header) || isSSEResponse(f.Response.Header)) {
+		f.Stream = true
+	}
+}
+
+func (a *ForceSniffAddon) StreamRequestModifier(f *proxy.Flow, body io.Reader) io.Reader {
+	if !f.Stream || f.Request == nil || !isStreamingGRPCHeader(f.Request.Header) {
+		return body
+	}
+	raw, ok := a.flowMeta.Load(f.Id)
+	if !ok {
+		return body
+	}
+	meta := raw.(*flowMetadata)
+	service, method := parseGRPCPath(f.Request.URL.Path)
+	observer := &grpcIncrementalCapture{requestID: meta.reqID, direction: webSocketDirectionClientToServer, service: service, method: method}
+	return &grpcStreamReader{source: body, capture: observer}
+}
+
+func (a *ForceSniffAddon) StreamResponseModifier(f *proxy.Flow, body io.Reader) io.Reader {
+	if !f.Stream || f.Response == nil {
+		return body
+	}
+	raw, ok := a.flowMeta.Load(f.Id)
+	if !ok {
+		return body
+	}
+	meta := raw.(*flowMetadata)
+	meta.streamMessagesEmitted = true
+	var capture *grpcIncrementalCapture
+	if isStreamingGRPCHeader(f.Response.Header) {
+		emitGRPCMetadata(meta.reqID, webSocketDirectionServerToClient, f.Response.Header, f.Response.StatusCode, "", "", false)
+		capture = &grpcIncrementalCapture{requestID: meta.reqID, direction: webSocketDirectionServerToClient}
+	}
+	preview := &http3BodyPreview{limit: int64(maxCapturedBodyPreviewBytes)}
+	return &grpcStreamReader{source: body, capture: capture, preview: preview, onDone: func(total int64, err error) {
+		meta.streamResponseSize = total
+		meta.streamResponseIncomplete = err != nil
+		original := f.Response.Body
+		f.Response.Body = preview.body
+		a.Response(f)
+		f.Response.Body = original
+	}}
+}
+
+type grpcStreamReader struct {
+	source  io.Reader
+	capture *grpcIncrementalCapture
+	preview *http3BodyPreview
+	total   int64
+	once    sync.Once
+	onDone  func(int64, error)
+}
+
+func (r *grpcStreamReader) Read(p []byte) (int, error) {
+	n, err := r.source.Read(p)
+	if n > 0 {
+		r.total += int64(n)
+		if r.capture != nil {
+			r.capture.consume(p[:n])
+		}
+		if r.preview != nil {
+			r.preview.Write(p[:n])
+		}
+	}
+	if err != nil {
+		r.once.Do(func() {
+			if r.capture != nil {
+				r.capture.finish()
+			}
+			captureErr := err
+			if err == io.EOF {
+				captureErr = nil
+			}
+			if r.onDone != nil {
+				r.onDone(r.total, captureErr)
+			}
+		})
+	}
+	return n, err
+}
+
+func (r *grpcStreamReader) Close() error {
+	if closer, ok := r.source.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+type grpcIncrementalCapture struct {
+	requestID   int64
+	direction   string
+	service     string
+	method      string
+	header      [5]byte
+	headerBytes int
+	remaining   uint32
+	declared    uint32
+	payload     []byte
+	index       int
+}
+
+func (c *grpcIncrementalCapture) consume(data []byte) {
+	for len(data) > 0 {
+		if c.headerBytes < 5 {
+			copied := copy(c.header[c.headerBytes:], data)
+			c.headerBytes += copied
+			data = data[copied:]
+			if c.headerBytes < 5 {
+				return
+			}
+			c.declared = binary.BigEndian.Uint32(c.header[1:])
+			c.remaining = c.declared
+			if c.remaining == 0 {
+				c.emit(false)
+				c.headerBytes = 0
+				c.payload = nil
+				continue
+			}
+		}
+		consumed := len(data)
+		if uint64(consumed) > uint64(c.remaining) {
+			consumed = int(c.remaining)
+		}
+		keep := maxCapturedBodyPreviewBytes - len(c.payload)
+		if keep > consumed {
+			keep = consumed
+		}
+		if keep > 0 {
+			c.payload = append(c.payload, data[:keep]...)
+		}
+		c.remaining -= uint32(consumed)
+		data = data[consumed:]
+		if c.remaining == 0 {
+			c.emit(false)
+			c.headerBytes = 0
+			c.payload = nil
+		}
+	}
+}
+
+func (c *grpcIncrementalCapture) finish() {
+	if c.headerBytes > 0 {
+		c.emit(true)
+		c.headerBytes = 0
+		c.payload = nil
+	}
+}
+
+func (c *grpcIncrementalCapture) emit(incomplete bool) {
+	c.index++
+	compressed := c.header[0] != 0
+	payloadBase64, previewTruncated := encodeGRPCPayloadPreview(c.payload)
+	truncated := incomplete || previewTruncated || uint32(len(c.payload)) < c.declared
+	hint := grpcDecodeHint(compressed, truncated)
+	var fields []protobufFieldHint
+	if !compressed && !truncated {
+		fields, hint = heuristicProtobufFields(c.payload)
+	}
+	if incomplete {
+		hint = "gRPC stream ended before the complete message was received."
+	}
+	emitGRPCMessageData(GRPCMessageData{MessageID: nextNativeStreamMessageID(), RequestID: c.requestID, Timestamp: time.Now(), Direction: c.direction, Index: c.index, Compressed: compressed, DeclaredLength: int64(c.declared), PayloadBase64: payloadBase64, Size: int(c.declared), Service: c.service, Method: c.method, Truncated: truncated, DecodeError: hint, ProtobufFields: fields})
+}
+
+// gRPC-Web text uses base64 framing and remains on the existing buffered decoder.
+func isStreamingGRPCHeader(header http.Header) bool {
+	return isGRPCHeader(header) && !strings.Contains(strings.ToLower(header.Get("Content-Type")), "grpc-web")
+}

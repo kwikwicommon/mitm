@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Dart
+.dart_tool/
+.packages
+build/
+
+# Go
+native/build/
+*.out
+*.exe
+
+.local
+/hook/native-build.local.toml

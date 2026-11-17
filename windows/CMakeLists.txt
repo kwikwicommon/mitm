@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.14)
+
+project(mitm LANGUAGES CXX)
+
+function(resolve_proxy_runtime_arch OUT_VAR)
+  if(CMAKE_VS_PLATFORM_NAME)
+    string(TOLOWER "${CMAKE_VS_PLATFORM_NAME}" PROXY_PLATFORM_NAME)
+  else()
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" PROXY_PLATFORM_NAME)
+  endif()
+
+  if(PROXY_PLATFORM_NAME MATCHES "^(x64|amd64|x86_64)$")
+    set(${OUT_VAR} "x64" PARENT_SCOPE)
+  elseif(PROXY_PLATFORM_NAME MATCHES "^(arm64|aarch64)$")
+    set(${OUT_VAR} "arm64" PARENT_SCOPE)
+  else()
+    set(${OUT_VAR} "${PROXY_PLATFORM_NAME}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+resolve_proxy_runtime_arch(PROXY_RUNTIME_ARCH)
+set(PROXY_RUNTIME_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/bin/${PROXY_RUNTIME_ARCH}/libproxy.dll")
+
+if(EXISTS "${PROXY_RUNTIME_LIBRARY}")
+  add_library(mitm SHARED IMPORTED GLOBAL)
+  set_target_properties(mitm PROPERTIES IMPORTED_LOCATION "${PROXY_RUNTIME_LIBRARY}")
+  install(FILES "${PROXY_RUNTIME_LIBRARY}" DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
+  set(mitm_bundled_libraries "${PROXY_RUNTIME_LIBRARY}" PARENT_SCOPE)
+else()
+  add_library(mitm INTERFACE)
+  set(mitm_bundled_libraries "" PARENT_SCOPE)
+  message(WARNING "mitm Windows runtime for ${PROXY_RUNTIME_ARCH} was not found at ${PROXY_RUNTIME_LIBRARY}")
+endif()
