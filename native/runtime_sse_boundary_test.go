@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"bytes"
@@ -22,9 +22,9 @@ func (r *sseByteReader) Close() error { return nil }
 
 func TestSSEFieldsAndFragmentedUTF8(t *testing.T) {
 	for _, separator := range []string{"\n", "\r\n", "\r"} {
-		payload := strings.Join([]string{"\ufeff: heartbeat", "event: token", "id: 7", "id: invalid\x00id", "retry: 1200", "retry: 1.5", "data: 你好🙂", "data", "data: second", "unknown", "", ""}, separator)
+		payload := strings.Join([]string{"\ufeff: heartbeat", "event: token", "id: 7", "id: invalid\x00id", "retry: 1200", "retry: 1.5", "data: \u4f60\u597d🙂", "data", "data: second", "unknown", "", ""}, separator)
 		events := parseSSEEvents([]byte(payload))
-		if len(events) != 1 || events[0].event != "token" || events[0].id != "7" || events[0].retry != "1200" || events[0].data != "你好🙂\n\nsecond" {
+		if len(events) != 1 || events[0].event != "token" || events[0].id != "7" || events[0].retry != "1200" || events[0].data != "\u4f60\u597d🙂\n\nsecond" {
 			t.Fatalf("incorrect SSE fields: %+v", events)
 		}
 		source := &sseByteReader{data: []byte(payload)}

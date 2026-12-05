@@ -1,4 +1,4 @@
-package main
+package mitm
 
 const (
 	maxCapturedBodyPreviewBytes       = 1024 * 1024
@@ -9,3 +9,38 @@ const (
 	maxWebSocketSessionPayloadBytes   = 64 * 1024 * 1024
 	maxWebSocketSessionFrameCount     = 100000
 )
+
+const (
+	mobileBodyPreviewBytes    = 64 << 10
+	mobileGatewayBodyBytes    = 256 << 10
+	mobileSSEBodyBytes        = 64 << 10
+	mobileWebSocketFrameBytes = 128 << 10
+)
+
+func capturePreviewLimit() int {
+	if inProcessCapture.Load() {
+		return mobileBodyPreviewBytes
+	}
+	return maxCapturedBodyPreviewBytes
+}
+
+func gatewayBodyLimit() int {
+	if inProcessCapture.Load() {
+		return mobileGatewayBodyBytes
+	}
+	return maxGatewayBufferedRequestBodySize
+}
+
+func sseBodyLimit() int {
+	if inProcessCapture.Load() {
+		return mobileSSEBodyBytes
+	}
+	return maxSSERewriteBodyBytes
+}
+
+func webSocketFrameLimit() int {
+	if inProcessCapture.Load() {
+		return mobileWebSocketFrameBytes
+	}
+	return maxWebSocketFramePayloadBytes
+}

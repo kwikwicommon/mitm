@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"crypto/tls"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"strings"
@@ -28,7 +29,7 @@ var defaultWebSocket webSocket
 // 	transfer(log, conn, remoteConn)
 // }
 
-func (s *webSocket) wss(res http.ResponseWriter, req *http.Request) {
+func (s *webSocket) wss(res http.ResponseWriter, req *http.Request, proxy *Proxy) {
 	log := log.WithField("in", "webSocket.wss").WithField("host", req.Host)
 
 	upgradeBuf, err := httputil.DumpRequest(req, false)
@@ -46,11 +47,28 @@ func (s *webSocket) wss(res http.ResponseWriter, req *http.Request) {
 	}
 	defer cconn.Close()
 
-	host := req.Host
-	if !strings.Contains(host, ":") {
-		host = host + ":443"
+	var conn net.Conn
+	if proxy.Opts.DialContext != nil {
+		conn, err = proxy.getUpstreamConn(req.Context(), req)
+		if err == nil {
+			upstream := tls.Client(conn, &tls.Config{
+				ServerName: req.URL.Hostname(), MinVersion: tls.VersionTLS12,
+				InsecureSkipVerify: proxy.Opts.SslInsecure,
+			})
+			err = upstream.HandshakeContext(req.Context())
+			if err != nil {
+				_ = conn.Close()
+			}
+			conn = upstream
+		}
+	} else {
+		host := req.Host
+		if !strings.Contains(host, ":") {
+			host += ":443"
+		}
+		conn, err = tls.Dial("tcp", host, nil)
 	}
-	conn, err := tls.Dial("tcp", host, nil)
+
 	if err != nil {
 		log.Errorf("tls.Dial: %v\n", err)
 		return

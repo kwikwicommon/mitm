@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"encoding/hex"
@@ -130,7 +130,7 @@ func copyIdentityKeys(dst, src map[string]any) {
 	if src == nil {
 		return
 	}
-	for _, key := range []string{"streamId", "connectionId", "quicStreamId", "quicConnectionId"} {
+	for _, key := range []string{"streamId", "connectionId", "quicStreamId", "quicConnectionId", "captureSource", "deviceId"} {
 		if value, ok := src[key]; ok {
 			dst[key] = value
 		}

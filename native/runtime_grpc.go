@@ -1,6 +1,7 @@
-package main
+package mitm
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -8,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 type GRPCMessageData struct {
@@ -17,6 +20,7 @@ type GRPCMessageData struct {
 	Direction      string              `json:"direction"`
 	Index          int                 `json:"index"`
 	Compressed     bool                `json:"compressed"`
+	GRPCEncoding   string              `json:"grpcEncoding,omitempty"`
 	DeclaredLength int64               `json:"declaredLength"`
 	PayloadBase64  string              `json:"payloadBase64,omitempty"`
 	Size           int                 `json:"size"`
@@ -35,6 +39,7 @@ type protobufFieldHint struct {
 
 type decodedGRPCFrame struct {
 	Compressed     bool
+	Trailer        bool
 	DeclaredLength int64
 	Payload        []byte
 	Truncated      bool
@@ -54,33 +59,44 @@ type GRPCMetadataData struct {
 	GRPCStatus string            `json:"grpcStatus,omitempty"`
 }
 
-func emitGRPCRequestStreamEvents(requestID int64, header http.Header, path string, body []byte) {
-	if requestID == 0 || !hasDartCallback() || !isGRPCHeader(header) {
+func emitGRPCRequestStreamEvents(consumer *runtimeEventConsumer, requestID int64, header http.Header, path string, body []byte) {
+	if requestID == 0 || !consumer.available() || !isGRPCHeader(header) {
 		return
 	}
 	service, method := parseGRPCPath(path)
-	emitGRPCMetadata(requestID, webSocketDirectionClientToServer, header, 0, service, method, false)
-	body = normalizeGRPCMessageBody(header, body)
-	emitGRPCMessages(requestID, webSocketDirectionClientToServer, body, service, method)
+	emitGRPCMetadata(consumer, requestID, webSocketDirectionClientToServer, header, 0, service, method, false)
+	emitGRPCBodyEvents(consumer, requestID, webSocketDirectionClientToServer, header, 0, body, service, method)
 }
 
-func emitGRPCResponseStreamEvents(requestID int64, statusCode int, header http.Header, body []byte) {
-	if requestID == 0 || !hasDartCallback() || !isGRPCHeader(header) {
+func emitGRPCResponseStreamEvents(consumer *runtimeEventConsumer, requestID int64, statusCode int, header http.Header, body []byte) {
+	if requestID == 0 || !consumer.available() || !isGRPCHeader(header) {
 		return
 	}
 	service := ""
 	method := ""
-	emitGRPCMetadata(requestID, webSocketDirectionServerToClient, header, statusCode, service, method, false)
-	body = normalizeGRPCMessageBody(header, body)
-	emitGRPCMessages(requestID, webSocketDirectionServerToClient, body, service, method)
-	if header.Get("grpc-status") != "" || header.Get("grpc-message") != "" {
-		emitGRPCMetadata(requestID, "trailer", header, statusCode, service, method, true)
-	}
+	emitGRPCMetadata(consumer, requestID, webSocketDirectionServerToClient, header, statusCode, service, method, false)
+	emitGRPCBodyEvents(consumer, requestID, webSocketDirectionServerToClient, header, statusCode, body, service, method)
 }
 
-func emitGRPCMessages(requestID int64, direction string, body []byte, service string, method string) {
-	frames := DecodeGRPCFrames(body)
-	for index, frame := range frames {
+func emitGRPCBodyEvents(consumer *runtimeEventConsumer, requestID int64, direction string, header http.Header, statusCode int, body []byte, service string, method string) {
+	grpcWeb := strings.Contains(strings.ToLower(header.Get("Content-Type")), "grpc-web")
+	frames := decodeGRPCFrames(normalizeGRPCMessageBody(header, body), grpcWeb)
+	encoding := header.Get("grpc-encoding")
+	response := direction == webSocketDirectionServerToClient
+	httpTrailer := response && (header.Get("grpc-status") != "" || header.Get("grpc-message") != "")
+	index := 0
+	for _, frame := range frames {
+		if frame.Trailer {
+			if !response || frame.Compressed || frame.Truncated {
+				continue
+			}
+			if trailer := parseGRPCWebTrailer(frame.Payload); len(trailer) > 0 {
+				emitGRPCMetadata(consumer, requestID, "trailer", trailer, statusCode, service, method, true)
+				httpTrailer = httpTrailer && !sameGRPCTrailerStatus(header, trailer)
+			}
+			continue
+		}
+		index++
 		messageID := nextNativeStreamMessageID()
 		payloadBase64, previewTruncated := encodeGRPCPayloadPreview(frame.Payload)
 		truncated := frame.Truncated || previewTruncated
@@ -88,13 +104,14 @@ func emitGRPCMessages(requestID int64, direction string, body []byte, service st
 		if decodeError == "" {
 			decodeError = grpcDecodeHint(frame.Compressed, previewTruncated)
 		}
-		emitGRPCMessageData(GRPCMessageData{
+		emitGRPCMessageData(consumer, GRPCMessageData{
 			MessageID:      messageID,
 			RequestID:      requestID,
 			Timestamp:      time.Now(),
 			Direction:      direction,
-			Index:          index + 1,
+			Index:          index,
 			Compressed:     frame.Compressed,
+			GRPCEncoding:   encoding,
 			DeclaredLength: frame.DeclaredLength,
 			PayloadBase64:  payloadBase64,
 			Size:           len(frame.Payload),
@@ -105,19 +122,52 @@ func emitGRPCMessages(requestID int64, direction string, body []byte, service st
 			ProtobufFields: frame.ProtobufFields,
 		})
 	}
+	if httpTrailer {
+		emitGRPCMetadata(consumer, requestID, "trailer", header, statusCode, service, method, true)
+	}
+}
+
+func parseGRPCWebTrailer(payload []byte) http.Header {
+	trailer := make(http.Header)
+	lines := strings.Split(strings.TrimSuffix(string(payload), "\r\n"), "\r\n")
+	for _, line := range lines {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
+			return nil
+		}
+		trailer.Add(name, strings.Trim(value, " \t"))
+	}
+	return trailer
+}
+
+func sameGRPCTrailerStatus(header, trailer http.Header) bool {
+	for _, name := range []string{"grpc-status", "grpc-message", "grpc-status-details-bin"} {
+		values := header.Values(name)
+		if len(values) > 0 && strings.Join(values, ", ") != strings.Join(trailer.Values(name), ", ") {
+			return false
+		}
+	}
+	return true
 }
 
 // DecodeGRPCFrames splits a gRPC body on the 5-byte prefix and, for
 // uncompressed messages, records a heuristic protobuf field walk.
 func DecodeGRPCFrames(body []byte) []decodedGRPCFrame {
+	return decodeGRPCFrames(body, false)
+}
+
+func decodeGRPCFrames(body []byte, grpcWeb bool) []decodedGRPCFrame {
 	if len(body) == 0 {
 		return nil
 	}
 	frames := make([]decodedGRPCFrame, 0, 1)
 	offset := 0
 	for offset < len(body) {
+		flags := body[offset]
+		trailer := grpcWeb && flags&0x80 != 0
 		if offset+5 > len(body) {
 			frames = append(frames, decodedGRPCFrame{
+				Trailer:        trailer,
 				DeclaredLength: int64(len(body) - offset),
 				Payload:        append([]byte(nil), body[offset:]...),
 				Truncated:      true,
@@ -125,13 +175,17 @@ func DecodeGRPCFrames(body []byte) []decodedGRPCFrame {
 			})
 			return frames
 		}
-		compressed := body[offset] != 0
+		compressed := flags != 0
+		if trailer {
+			compressed = flags != 0x80
+		}
 		declaredLength := int64(binary.BigEndian.Uint32(body[offset+1 : offset+5]))
 		payloadStart := offset + 5
 		payloadEnd := int64(payloadStart) + declaredLength
 		if payloadEnd > int64(len(body)) {
 			frames = append(frames, decodedGRPCFrame{
 				Compressed:     compressed,
+				Trailer:        trailer,
 				DeclaredLength: declaredLength,
 				Payload:        append([]byte(nil), body[payloadStart:]...),
 				Truncated:      true,
@@ -142,10 +196,11 @@ func DecodeGRPCFrames(body []byte) []decodedGRPCFrame {
 		payload := append([]byte(nil), body[payloadStart:int(payloadEnd)]...)
 		frame := decodedGRPCFrame{
 			Compressed:     compressed,
+			Trailer:        trailer,
 			DeclaredLength: declaredLength,
 			Payload:        payload,
 		}
-		if !compressed {
+		if !compressed && !trailer {
 			fields, hint := heuristicProtobufFields(payload)
 			frame.ProtobufFields = fields
 			if hint != "" && frame.DecodeError == "" {
@@ -270,15 +325,15 @@ func hexPrefix(payload []byte) string {
 	return string(out)
 }
 
-func emitGRPCMessageData(data GRPCMessageData) {
-	if !hasDartCallback() {
+func emitGRPCMessageData(consumer *runtimeEventConsumer, data GRPCMessageData) {
+	if !consumer.available() {
 		return
 	}
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
 		return
 	}
-	dispatchDartCallback(data.MessageID, "grpc_message", string(jsonBytes))
+	consumer.dispatch(data.MessageID, "grpc_message", string(jsonBytes))
 }
 
 func encodeGRPCPayloadPreview(payload []byte) (string, bool) {
@@ -287,14 +342,15 @@ func encodeGRPCPayloadPreview(payload []byte) (string, bool) {
 	}
 	preview := payload
 	truncated := false
-	if len(preview) > maxCapturedBodyPreviewBytes {
-		preview = preview[:maxCapturedBodyPreviewBytes]
+	if len(preview) > capturePreviewLimit() {
+		preview = preview[:capturePreviewLimit()]
 		truncated = true
 	}
 	return base64.StdEncoding.EncodeToString(preview), truncated
 }
 
 func emitGRPCMetadata(
+	consumer *runtimeEventConsumer,
 	requestID int64,
 	direction string,
 	header http.Header,
@@ -303,7 +359,7 @@ func emitGRPCMetadata(
 	method string,
 	trailer bool,
 ) {
-	if !hasDartCallback() {
+	if !consumer.available() {
 		return
 	}
 	metadata := collectGRPCMetadata(header)
@@ -337,7 +393,7 @@ func emitGRPCMetadata(
 	if trailer {
 		messageType = "grpc_trailer"
 	}
-	dispatchDartCallback(messageID, messageType, string(jsonBytes))
+	consumer.dispatch(messageID, messageType, string(jsonBytes))
 }
 
 func collectGRPCMetadata(header http.Header) map[string]string {
@@ -361,12 +417,26 @@ func normalizeGRPCMessageBody(header http.Header, body []byte) []byte {
 	if !isGRPCWebTextHeader(header) || len(body) == 0 {
 		return body
 	}
-	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(body)))
-	n, err := base64.StdEncoding.Decode(decoded, compactGRPCWebTextBody(body))
-	if err != nil {
-		return body
+	encoded := compactGRPCWebTextBody(body)
+	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
+	written := 0
+	for len(encoded) > 0 {
+		end := len(encoded)
+		// A text stream may contain independently padded chunks.
+		if padding := bytes.IndexByte(encoded, '='); padding >= 0 {
+			end = padding + 1
+			if end < len(encoded) && encoded[end] == '=' {
+				end++
+			}
+		}
+		n, err := base64.StdEncoding.Decode(decoded[written:], encoded[:end])
+		written += n
+		if err != nil {
+			break
+		}
+		encoded = encoded[end:]
 	}
-	return decoded[:n]
+	return decoded[:written]
 }
 
 func isGRPCWebTextHeader(header http.Header) bool {

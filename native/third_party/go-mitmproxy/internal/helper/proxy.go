@@ -17,7 +17,8 @@ import (
 
 // GetProxyConn connect proxy
 // ref: http/transport.go dialConn func
-func GetProxyConn(ctx context.Context, proxyUrl *url.URL, address string, sslInsecure bool) (net.Conn, error) {
+func GetProxyConn(ctx context.Context, proxyUrl *url.URL, address string, sslInsecure bool,
+	dialContext func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	var conn net.Conn
 	if proxyUrl.Scheme == "socks5" {
 		//检测socks5认证信息
@@ -36,13 +37,9 @@ func GetProxyConn(ctx context.Context, proxyUrl *url.URL, address string, sslIns
 			DialContext(ctx context.Context, network, addr string) (net.Conn, error)
 		})
 		conn, err = dc.DialContext(ctx, "tcp", address)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
 		return conn, err
 	} else {
-		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", proxyUrl.Host)
+		conn, err := dialContext(ctx, "tcp", proxyUrl.Host)
 		if err != nil {
 			return nil, err
 		}

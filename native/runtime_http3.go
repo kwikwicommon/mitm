@@ -1,7 +1,8 @@
-package main
+package mitm
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -15,15 +16,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
 const http3ProtocolLabel = "HTTP/3"
 
 type http3Runtime struct {
-	mu     sync.Mutex
-	server *http3.Server
-	conn   net.PacketConn
+	mu          sync.Mutex
+	server      *http3.Server
+	conn        net.PacketConn
+	connections map[*quic.Conn]string
+	consumer    *runtimeEventConsumer
 }
 
 var (
@@ -40,27 +44,17 @@ func http3ShouldListen(enhanced bool, explicit *bool) bool {
 }
 
 func startHTTP3(port int) error {
+	return startHTTP3ForConsumer(port, captureRuntimeEventConsumer())
+}
+
+func startHTTP3ForConsumer(port int, consumer *runtimeEventConsumer) error {
 	if port <= 0 || port > 65535 {
 		return fmt.Errorf("http3 port %d is outside the valid range", port)
 	}
-	certPath, keyPath := currentCACertificatePath()
-	if certPath == "" || keyPath == "" {
-		return fmt.Errorf("HTTP/3 MITM requires the ForceSniff CA certificate paths")
+	if !CaptureCertificateAvailable() {
+		return certificateFailure("certificate_unavailable", "HTTP/3 requires an active ForceSniff capture certificate.")
 	}
-	ca, err := NewForceSniffCA(certPath, keyPath)
-	if err != nil {
-		return fmt.Errorf("HTTP/3 MITM CA: %w", err)
-	}
-	tlsConfig := http3.ConfigureTLSConfig(&tls.Config{
-		MinVersion: tls.VersionTLS13,
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := strings.TrimSpace(hello.ServerName)
-			if name == "" {
-				name = "localhost"
-			}
-			return ca.GetCert(name)
-		},
-	})
+	tlsConfig := newHTTP3TLSConfig(captureCA{}.GetCert)
 
 	http3State.mu.Lock()
 	defer http3State.mu.Unlock()
@@ -72,20 +66,74 @@ func startHTTP3(port int) error {
 	if err != nil {
 		return fmt.Errorf("http3 udp listen %s: %w", address, err)
 	}
+	connections := make(map[*quic.Conn]string)
 	server := &http3.Server{
-		Addr:      address,
-		TLSConfig: tlsConfig,
-		Handler:   http.HandlerFunc(handleHTTP3),
+		Addr:        address,
+		TLSConfig:   tlsConfig,
+		Handler:     bindHTTP3Handler(consumer),
+		ConnContext: trackHTTP3Connection,
 	}
 	http3State.server = server
 	http3State.conn = packetConn
+	http3State.connections = connections
+	http3State.consumer = consumer
 	go func() {
 		if err := server.Serve(packetConn); err != nil && !isHTTP3Closed(err) {
 			log.Printf("[PROXY] HTTP/3 server stopped: %v", err)
 		}
+		http3State.mu.Lock()
+		exited := http3State.server == server
+		if exited {
+			http3State.server = nil
+			http3State.conn = nil
+			http3State.connections = nil
+			http3State.consumer = nil
+		}
+		http3State.mu.Unlock()
+		if exited {
+			stopMobileHTTP3Sources(server)
+			_ = packetConn.Close()
+		}
 	}()
 	log.Printf("[PROXY] HTTP/3 MITM listening on udp %s", address)
 	return nil
+}
+
+func trackHTTP3Connection(ctx context.Context, connection *quic.Conn) context.Context {
+	name := connection.ConnectionState().TLS.ServerName
+	http3State.mu.Lock()
+	connections := http3State.connections
+	if connections != nil {
+		connections[connection] = name
+	}
+	http3State.mu.Unlock()
+	go func() {
+		<-connection.Context().Done()
+		http3State.mu.Lock()
+		delete(connections, connection)
+		http3State.mu.Unlock()
+	}()
+	if http3RequiresTCP(name) {
+		_ = connection.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeRequestRejected), "This domain requires HTTP over TCP.")
+	}
+	return ctx
+}
+
+func newHTTP3TLSConfig(getCertificate func(string) (*tls.Certificate, error)) *tls.Config {
+	return http3.ConfigureTLSConfig(&tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			name := strings.TrimSpace(hello.ServerName)
+			if http3RequiresTCP(name) {
+				return nil, fmt.Errorf("HTTP/3 is disabled for %s; use HTTP over TCP", name)
+			}
+			if name == "" {
+				name = "localhost"
+			}
+			return getCertificate(name)
+		},
+	})
 }
 
 func stopHTTP3() {
@@ -94,7 +142,10 @@ func stopHTTP3() {
 	conn := http3State.conn
 	http3State.server = nil
 	http3State.conn = nil
+	http3State.connections = nil
+	http3State.consumer = nil
 	http3State.mu.Unlock()
+	stopMobileHTTP3Sources(server)
 	if server != nil {
 		_ = server.Close()
 	}
@@ -111,27 +162,102 @@ func isHTTP3Closed(err error) bool {
 	return strings.Contains(text, "use of closed") || strings.Contains(text, "server closed") || strings.Contains(text, "quic: server closed")
 }
 
+func bindHTTP3Handler(consumer *runtimeEventConsumer) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleHTTP3ForConsumer(consumer, w, r)
+	})
+}
+
 func handleHTTP3(w http.ResponseWriter, r *http.Request) {
+	handleHTTP3ForConsumer(runtimeEventConsumerFromContext(r.Context()), w, r)
+}
+
+func handleHTTP3ForConsumer(consumer *runtimeEventConsumer, w http.ResponseWriter, r *http.Request) {
+	if http3RequiresTCP(r.Host) {
+		http.Error(w, "This domain requires HTTP/2 or HTTP/1.1 over TCP.", http.StatusMisdirectedRequest)
+		return
+	}
 	started := time.Now()
+	program := activePolicy.Load()
+	ctx := withRuntimeEventConsumer(r.Context(), consumer)
+	r = r.WithContext(contextWithPolicy(ctx, program))
 	reqID := nextNativeEventID()
+	gatewayRule := gatewayRuleWithPolicy(r.Context(), r.Host)
+	if gatewayRule.Action == "block" {
+		http.Error(w, "Request blocked by ForceSniff Gateway", http.StatusForbidden)
+		return
+	}
+	if gatewayRule.Action == "silent" {
+		reqID = 0
+	}
+	if program != nil && reqID != 0 {
+		policyByRequest.Store(reqID, program)
+		defer policyByRequest.Delete(reqID)
+	}
 	requestProvenance := clientRequestSourceProvenance(r, http3ProtocolLabel, 3, nil, w)
+	if inProcessCapture.Load() {
+		if requestProvenance == nil {
+			requestProvenance = make(map[string]any)
+		}
+		requestProvenance["captureSource"] = "mobileStandalone"
+	}
+	if device, ok := r.Context().Value(mobileHTTP3DeviceKey{}).(string); ok {
+		if requestProvenance == nil {
+			requestProvenance = make(map[string]any)
+		}
+		requestProvenance["captureSource"] = "mobileIpTunnel"
+		requestProvenance["deviceId"] = device
+	}
+	path, rawQuery := "", ""
+	if r.URL != nil {
+		path, rawQuery = r.URL.Path, r.URL.RawQuery
+	}
 	// Keep forwarding storage separate from the bounded interception preview.
 	requestBody, err := os.CreateTemp("", "forcesniff-http3-body-*")
 	if err != nil {
-		writeHTTP3Response(w, reqID, started, http.StatusInsufficientStorage, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusInsufficientStorage, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
 		return
 	}
 	defer os.Remove(requestBody.Name())
 	defer requestBody.Close()
-	requestPreview := &http3BodyPreview{limit: http3MaxBody}
-	requestSize, err := io.Copy(io.MultiWriter(requestBody, requestPreview), r.Body)
+	var source io.Reader = r.Body
+	editLimit := http3MaxBody
+	const mobileHTTP3UploadLimit = 2 << 20
+	if inProcessCapture.Load() {
+		editLimit = mobileBodyPreviewBytes
+		source = io.LimitReader(source, mobileHTTP3UploadLimit+1)
+	}
+	var requestCapture *grpcIncrementalCapture
+	if reqID != 0 && consumer.available() && isStreamingGRPCHeader(r.Header) {
+		service, method := parseGRPCPath(path)
+		emitGRPCMetadata(consumer, reqID, webSocketDirectionClientToServer, r.Header, 0, service, method, false)
+		requestCapture = &grpcIncrementalCapture{
+			consumer:  consumer,
+			requestID: reqID,
+			direction: webSocketDirectionClientToServer,
+			service:   service,
+			method:    method,
+			encoding:  r.Header.Get("grpc-encoding"),
+		}
+		source = &grpcStreamReader{source: source, capture: requestCapture}
+	}
+	requestPreview := &http3BodyPreview{limit: editLimit}
+	requestSize, err := io.Copy(io.MultiWriter(requestBody, requestPreview), source)
+	if requestCapture != nil {
+		requestCapture.finish()
+	}
 	_ = r.Body.Close()
 	if err != nil {
-		writeHTTP3Response(w, reqID, started, http.StatusBadRequest, http.Header{}, []byte("Failed to read HTTP/3 request body: "+err.Error()), http3ProtocolLabel, requestProvenance)
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusBadRequest, http.Header{}, []byte("Failed to read HTTP/3 request body: "+err.Error()), http3ProtocolLabel, requestProvenance)
+		return
+	}
+	if inProcessCapture.Load() && requestSize > mobileHTTP3UploadLimit {
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusRequestEntityTooLarge, http.Header{},
+			[]byte("Standalone HTTP/3 request body exceeds the device limit"), http3ProtocolLabel, requestProvenance)
 		return
 	}
 	if _, err := requestBody.Seek(0, io.SeekStart); err != nil {
-		writeHTTP3Response(w, reqID, started, http.StatusInsufficientStorage, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusInsufficientStorage, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
 		return
 	}
 	body := requestPreview.body
@@ -145,12 +271,6 @@ func handleHTTP3(w http.ResponseWriter, r *http.Request) {
 	headerEntries := headersToEntries(r.Header)
 	bodyBase64, bodySize, bodyTruncated := captureBodyPreview(body, requestSize)
 	clientAddress, clientPort := splitHostPortLoose(r.RemoteAddr)
-	path := ""
-	rawQuery := ""
-	if r.URL != nil {
-		path = r.URL.Path
-		rawQuery = r.URL.RawQuery
-	}
 	requestData := RequestData{
 		ID:               reqID,
 		Method:           r.Method,
@@ -170,38 +290,42 @@ func handleHTTP3(w http.ResponseWriter, r *http.Request) {
 		ClientPort:       clientPort,
 		SourceProvenance: requestProvenance,
 	}
-	emitGRPCRequestStreamEvents(reqID, r.Header, path, body)
+	if requestCapture == nil {
+		emitGRPCRequestStreamEvents(consumer, reqID, r.Header, path, body)
+	}
 
 	action := Action{Type: "continue"}
-	if currentDartCallback() != nil {
+	var policyInput policyRequestSnapshot
+	if program != nil && reqID != 0 {
+		if program.requestRules || program.responseRules {
+			policyInput = requestPolicyView(requestData, body)
+		}
+		action = evaluatePublishedRequest(r.Context(), program, requestData, policyInput, gatewayRule, body)
+	} else if reqID != 0 && consumer.available() {
 		encoded, err := jsonMarshal(requestData)
 		if err == nil {
 			if isRequestInterceptionEnabled() {
 				ch := make(chan Action, 1)
-				pendingRequests.Store(reqID, ch)
-				if dispatchDartCallback(reqID, "request", encoded) {
-					action = waitForPendingActionWithContext(r.Context(), reqID, ch, "http3 request", pendingActionTimeout)
-				} else {
-					pendingRequests.Delete(reqID)
-					cacheRequestData(requestData)
+				if consumer.registerPendingAction(reqID, ch) {
+					if consumer.dispatch(reqID, "request", encoded) {
+						action = waitForPendingActionWithContext(r.Context(), reqID, ch, "http3 request", pendingActionTimeout)
+					} else {
+						pendingRequests.CompareAndDelete(reqID, ch)
+					}
 				}
-			} else if !dispatchDartCallback(reqID, "request_observe", encoded) {
-				cacheRequestData(requestData)
+			} else {
+				consumer.dispatch(reqID, "request_observe", encoded)
 			}
 		}
-	} else {
-		cacheRequestData(requestData)
 	}
 
 	switch action.Type {
 	case "drop":
-		writeHTTP3Response(w, reqID, started, http.StatusForbidden, http.Header{"Content-Type": []string{"text/plain"}}, []byte("Request dropped by ForceSniff"), "HTTP/3", requestProvenance)
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusForbidden, http.Header{"Content-Type": []string{"text/plain"}}, []byte("Request dropped by ForceSniff"), "HTTP/3", requestProvenance)
 		return
 	case "mock":
-		status := normalizeMockStatusCode(action.StatusCode)
-		header := http.Header{}
-		applyActionHeaders(header, action.Headers)
-		writeHTTP3Response(w, reqID, started, status, header, resolveActionBody(action), http3ProtocolLabel, requestProvenance)
+		mock := buildMockResponseWithContext(r.Context(), action)
+		writeHTTP3Response(consumer, w, reqID, started, mock.StatusCode, mock.Header, mock.Body, http3ProtocolLabel, requestProvenance)
 		return
 	case "modify":
 		if action.Method != "" {
@@ -214,14 +338,15 @@ func handleHTTP3(w http.ResponseWriter, r *http.Request) {
 			applyActionHeaders(r.Header, action.Headers)
 			removeActionHeaders(r.Header, action.RemoveHeaders)
 		}
+		applyActionHeaderValues(r.Header, action.HeaderValues)
 		if hasActionBody(action) {
 			body = resolveActionBody(action)
 			forwardBody = bytes.NewReader(body)
 			requestSize = int64(len(body))
 		}
 		if requestOps := selectBodyOps(action.BodyOps, "request"); len(requestOps) > 0 {
-			if requestSize > http3MaxBody {
-				writeHTTP3Response(w, reqID, started, http.StatusRequestEntityTooLarge, http.Header{}, []byte("HTTP/3 request body exceeds the interception edit limit"), http3ProtocolLabel, requestProvenance)
+			if requestSize > editLimit {
+				writeHTTP3Response(consumer, w, reqID, started, http.StatusRequestEntityTooLarge, http.Header{}, []byte("HTTP/3 request body exceeds the interception edit limit"), http3ProtocolLabel, requestProvenance)
 				return
 			}
 			body = applyBodyOps(body, requestOps)
@@ -236,26 +361,72 @@ func handleHTTP3(w http.ResponseWriter, r *http.Request) {
 
 	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, forwardBody)
 	if err != nil {
-		writeHTTP3Response(w, reqID, started, http.StatusBadGateway, http.Header{"Content-Type": []string{"text/plain"}}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusBadGateway, http.Header{"Content-Type": []string{"text/plain"}}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
 		return
 	}
 	upstreamReq.ContentLength = requestSize
 	copyForwardHeaders(upstreamReq.Header, r.Header)
 	upstreamReq.Trailer = r.Trailer.Clone()
-	upstreamResp, err := http3Client.Do(upstreamReq)
+	var upstreamResp *http.Response
+	var upstreamTiming *RequestTiming
+	var upstreamErr error
+	if program != nil || inProcessCapture.Load() {
+		if _, bufferedFile := forwardBody.(*os.File); bufferedFile {
+			upstreamReq.GetBody = func() (io.ReadCloser, error) { return os.Open(requestBody.Name()) }
+		}
+		if reqID != 0 {
+			upstreamReq = applyReverseProxyRule(upstreamReq)
+		}
+		if _, _, availableErr := runtimeProxyGateway.currentTransports(); availableErr == nil {
+			trace := newTrafficPolicyTrace()
+			if reqID != 0 {
+				err = applyRequestThrottleWithContext(r.Context(), int(requestSize), trace, host)
+			}
+			if err == nil {
+				upstreamResp, _, _, upstreamTiming, err = runtimeProxyGateway.roundTrip(upstreamReq, trace)
+				upstreamErr = err
+			}
+			if err == nil && reqID != 0 {
+				err = applyResponseThrottleWithContext(r.Context(), upstreamResp, trace, host)
+			}
+		} else {
+			upstreamResp, err = http3Client.Do(upstreamReq)
+			upstreamErr = err
+		}
+	} else {
+		upstreamResp, err = http3Client.Do(upstreamReq)
+		upstreamErr = err
+	}
 	if err != nil {
-		writeHTTP3Response(w, reqID, started, http.StatusBadGateway, http.Header{"Content-Type": []string{"text/plain"}}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
+		if upstreamResp != nil {
+			_ = upstreamResp.Body.Close()
+		}
+		provenance := requestProvenance
+		if upstreamErr != nil {
+			failure := classifyUpstreamFailure(upstreamErr)
+			provenance = mergeSourceProvenance(requestProvenance, map[string]any{
+				"transportFailure": failure, "transportFailureTiming": upstreamTiming,
+			})
+		}
+		writeHTTP3Response(consumer, w, reqID, started, http.StatusBadGateway, http.Header{"Content-Type": []string{"text/plain"}}, []byte(err.Error()), http3ProtocolLabel, provenance)
 		return
 	}
 	defer upstreamResp.Body.Close()
+	clearUpstreamFailureHeader(upstreamResp.Header)
+	clearUpstreamFailureHeader(upstreamResp.Trailer)
+	filterHTTP3Advertisement(host, upstreamResp.Header)
+	responseCapture := observeHTTP3GRPCResponse(consumer, reqID, path, upstreamResp)
+	if responseCapture != nil {
+		defer responseCapture.finish()
+	}
 	if http3ResponseBodyOpsAllowed(upstreamResp, action.BodyOps) {
-		respBody, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, http3MaxBody+1))
-		if readErr != nil || int64(len(respBody)) > http3MaxBody {
+		respBody, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, editLimit+1))
+		if readErr != nil || int64(len(respBody)) > editLimit {
 			message := "HTTP/3 response body exceeds the interception edit limit"
 			if readErr != nil {
 				message = "Failed to read HTTP/3 response body: " + readErr.Error()
 			}
-			writeHTTP3Response(w, reqID, started, http.StatusBadGateway, http.Header{}, []byte(message), http3ProtocolLabel, requestProvenance)
+			writeHTTP3Response(consumer, w, reqID, started, http.StatusBadGateway, http.Header{}, []byte(message), http3ProtocolLabel, requestProvenance)
 			return
 		}
 		if upstreamResp.Header == nil {
@@ -266,15 +437,75 @@ func handleHTTP3(w http.ResponseWriter, r *http.Request) {
 		upstreamResp.ContentLength = int64(len(respBody))
 		upstreamResp.Header.Del("Content-Length")
 	}
-	if err := rewriteSSEResponse(upstreamResp, reqID); err != nil {
-		writeHTTP3Response(w, reqID, started, http.StatusBadGateway, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
-		return
+	var event http3PolicyEvent
+	if program != nil && reqID != 0 {
+		event.data, err = preparePublishedHTTP3Response(upstreamReq, reqID, policyInput, upstreamResp, program)
+		if err != nil {
+			writeHTTP3Response(consumer, w, reqID, started, http.StatusBadGateway, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
+			return
+		}
+		if event.data.PolicyReport == nil && program.responseRules {
+			event.observe = func(response ResponseData, preview []byte) policyEventMetadata {
+				return observePublishedHTTP3Response(program, policyInput, response, preview)
+			}
+		}
+	}
+	if reqID != 0 {
+		if err := rewriteSSEResponseWithContext(r.Context(), upstreamResp, reqID); err != nil {
+			writeHTTP3Response(consumer, w, reqID, started, http.StatusBadGateway, http.Header{}, []byte(err.Error()), http3ProtocolLabel, requestProvenance)
+			return
+		}
 	}
 	defer upstreamResp.Body.Close()
-	streamHTTP3Response(w, reqID, started, upstreamResp, requestProvenance)
+	streamHTTP3ResponseForConsumer(consumer, w, reqID, started, upstreamResp, requestProvenance, http3ResponseStreamOptions{
+		policy:      event,
+		grpcCapture: responseCapture,
+	})
 }
 
-func writeHTTP3Response(w http.ResponseWriter, requestID int64, started time.Time, status int, header http.Header, body []byte, protocol string, requestProvenance map[string]any) {
+func observeHTTP3GRPCResponse(consumer *runtimeEventConsumer, requestID int64, path string, resp *http.Response) *grpcIncrementalCapture {
+	if requestID == 0 || !consumer.available() || !isStreamingGRPCHeader(resp.Header) {
+		return nil
+	}
+	service, method := parseGRPCPath(path)
+	status := resp.StatusCode
+	emitGRPCMetadata(consumer, requestID, webSocketDirectionServerToClient, resp.Header, status, service, method, false)
+	capture := &grpcIncrementalCapture{
+		consumer:  consumer,
+		requestID: requestID,
+		direction: webSocketDirectionServerToClient,
+		service:   service,
+		method:    method,
+		encoding:  resp.Header.Get("grpc-encoding"),
+	}
+	initialHeader := resp.Header
+	resp.Body = &grpcStreamReader{
+		source:  resp.Body,
+		capture: capture,
+		onDone: func(_ int64, err error) {
+			if err != nil {
+				return
+			}
+			trailers := resp.Trailer.Clone()
+			if len(trailers) == 0 {
+				trailers = make(http.Header)
+			}
+			for _, name := range []string{"grpc-status", "grpc-message", "grpc-status-details-bin"} {
+				if len(trailers.Values(name)) == 0 {
+					for _, value := range initialHeader.Values(name) {
+						trailers.Add(name, value)
+					}
+				}
+			}
+			if len(trailers) != 0 {
+				emitGRPCMetadata(consumer, requestID, "trailer", trailers, status, service, method, true)
+			}
+		},
+	}
+	return capture
+}
+
+func writeHTTP3Response(consumer *runtimeEventConsumer, w http.ResponseWriter, requestID int64, started time.Time, status int, header http.Header, body []byte, protocol string, requestProvenance map[string]any) {
 	for name, values := range header {
 		if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding") {
 			continue
@@ -285,12 +516,20 @@ func writeHTTP3Response(w http.ResponseWriter, requestID int64, started time.Tim
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
-	emitHTTP3Response(requestID, started, status, header, body, int64(len(body)), false, protocol, requestProvenance)
+	emitGRPCResponseStreamEvents(consumer, requestID, status, header, body)
+	emitHTTP3Response(consumer, requestID, started, status, header, body, int64(len(body)), false, protocol, nil, requestProvenance, http3PolicyEvent{})
 }
 
-func emitHTTP3Response(requestID int64, started time.Time, status int, header http.Header, body []byte, total int64, incomplete bool, protocol string, requestProvenance map[string]any) {
+func emitHTTP3Response(consumer *runtimeEventConsumer, requestID int64, started time.Time, status int, header http.Header, body []byte, total int64, incomplete bool, protocol string, upstreamTLS *tls.ConnectionState, requestProvenance map[string]any, event http3PolicyEvent) {
+	if requestID == 0 {
+		return
+	}
 	bodyBase64, bodySize, bodyTruncated := captureBodyPreview(body, total)
 	completed := time.Now()
+	tlsInfo := extractTLSInfo(upstreamTLS)
+	if tlsInfo == nil {
+		tlsInfo = &TLSInfo{Protocol: "TLS 1.3"}
+	}
 	responseData := ResponseData{
 		RequestID:       requestID,
 		StatusCode:      status,
@@ -302,19 +541,30 @@ func emitHTTP3Response(requestID int64, started time.Time, status int, header ht
 		IsSSE:           isSSEResponse(header),
 		Duration:        completed.Sub(started).Milliseconds(),
 		ProtocolVersion: protocol,
-		TLSInfo: &TLSInfo{
-			Protocol: "TLS 1.3",
-		},
+		TLSInfo:          tlsInfo,
 		Timestamp:        completed,
 		SourceProvenance: responseSourceProvenance(requestProvenance, status),
 	}
-	emitGRPCResponseStreamEvents(requestID, status, header, body)
-	if currentDartCallback() != nil {
-		if encoded, err := jsonMarshal(responseData); err == nil && dispatchDartCallback(requestID, "response", encoded) {
-			return
+	if failure, ok := requestProvenance["transportFailure"].(upstreamFailureEvidence); ok {
+		responseData.SourceProvenance = attachUpstreamFailure(responseData.SourceProvenance, &failure)
+		if timing, ok := requestProvenance["transportFailureTiming"].(*RequestTiming); ok {
+			responseData.Timing = completeResponseTiming(timing, responseData.Duration, completed, protocol)
 		}
 	}
-	cacheResponseData(responseData)
+	messageType := "response"
+	if program := policyForRequest(requestID); program != nil {
+		responseData.PolicyRevision = program.Revision
+		messageType = "response_final"
+		responseData.policyEventMetadata = event.data
+		if event.observe != nil {
+			responseData.policyEventMetadata = event.observe(responseData, body)
+		}
+	}
+	if consumer.available() {
+		if encoded, err := jsonMarshal(responseData); err == nil {
+			consumer.dispatchBody(requestID, messageType, encoded, body)
+		}
+	}
 }
 
 // http3BodyPreview accepts every byte while retaining only a bounded prefix.
@@ -346,7 +596,19 @@ func (f http3FlushWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
+type http3ResponseStreamOptions struct {
+	policy      http3PolicyEvent
+	grpcCapture *grpcIncrementalCapture
+}
+
 func streamHTTP3Response(w http.ResponseWriter, requestID int64, started time.Time, resp *http.Response, provenance map[string]any) {
+	streamHTTP3ResponseForConsumer(captureRuntimeEventConsumer(), w, requestID, started, resp, provenance, http3ResponseStreamOptions{})
+}
+
+func streamHTTP3ResponseForConsumer(consumer *runtimeEventConsumer, w http.ResponseWriter, requestID int64, started time.Time, resp *http.Response, provenance map[string]any, option http3ResponseStreamOptions) {
+	if option.grpcCapture == nil {
+		option.grpcCapture = observeHTTP3GRPCResponse(consumer, requestID, "", resp)
+	}
 	for name, values := range resp.Header {
 		if strings.EqualFold(name, "Transfer-Encoding") || strings.EqualFold(name, "Trailer") {
 			continue
@@ -357,8 +619,11 @@ func streamHTTP3Response(w http.ResponseWriter, requestID int64, started time.Ti
 		w.Header().Add("Trailer", name)
 	}
 	w.WriteHeader(resp.StatusCode)
-	preview := &http3BodyPreview{limit: int64(maxCapturedBodyPreviewBytes)}
+	preview := &http3BodyPreview{limit: int64(capturePreviewLimit())}
 	total, err := io.Copy(io.MultiWriter(http3FlushWriter{w}, preview), resp.Body)
+	if option.grpcCapture != nil {
+		option.grpcCapture.finish()
+	}
 	for name, values := range resp.Trailer {
 		w.Header()[name] = append([]string(nil), values...)
 	}
@@ -366,7 +631,10 @@ func streamHTTP3Response(w http.ResponseWriter, requestID int64, started time.Ti
 	for name, values := range resp.Trailer {
 		capturedHeader[name] = append([]string(nil), values...)
 	}
-	emitHTTP3Response(requestID, started, resp.StatusCode, capturedHeader, preview.body, total, err != nil, http3ProtocolLabel, provenance)
+	if option.grpcCapture == nil {
+		emitGRPCResponseStreamEvents(consumer, requestID, resp.StatusCode, capturedHeader, preview.body)
+	}
+	emitHTTP3Response(consumer, requestID, started, resp.StatusCode, capturedHeader, preview.body, total, err != nil, http3ProtocolLabel, resp.TLS, provenance, option.policy)
 	if err != nil {
 		log.Printf("[PROXY] HTTP/3 response stream failed: %v", err)
 		// Abort the HTTP stream rather than completing a partial body successfully.

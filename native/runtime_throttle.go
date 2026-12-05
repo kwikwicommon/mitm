@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"context"
@@ -32,7 +32,7 @@ func applyRequestThrottle(requestSize int, trace *TrafficPolicyTrace, host strin
 }
 
 func applyRequestThrottleWithContext(ctx context.Context, requestSize int, trace *TrafficPolicyTrace, host string) error {
-	return trafficPolicyEngine.ApplyRequestThrottleWithContext(ctx, requestSize, trace, host)
+	return engineForContext(ctx).ApplyRequestThrottleWithContext(ctx, requestSize, trace, host)
 }
 
 func applyResponseThrottle(resp *http.Response, trace *TrafficPolicyTrace, host string) error {
@@ -40,7 +40,7 @@ func applyResponseThrottle(resp *http.Response, trace *TrafficPolicyTrace, host 
 }
 
 func applyResponseThrottleWithContext(ctx context.Context, resp *http.Response, trace *TrafficPolicyTrace, host string) error {
-	return trafficPolicyEngine.ApplyResponseThrottleWithContext(ctx, resp, trace, host)
+	return engineForContext(ctx).ApplyResponseThrottleWithContext(ctx, resp, trace, host)
 }
 
 func applyWebSocketThrottle(direction string, payloadSize int, host string) error {
@@ -48,5 +48,5 @@ func applyWebSocketThrottle(direction string, payloadSize int, host string) erro
 }
 
 func applyWebSocketThrottleWithContext(ctx context.Context, direction string, payloadSize int, host string) error {
-	return trafficPolicyEngine.ApplyWebSocketThrottleWithContext(ctx, direction, payloadSize, host)
+	return engineForContext(ctx).ApplyWebSocketThrottleWithContext(ctx, direction, payloadSize, host)
 }

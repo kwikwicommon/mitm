@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/lqqyt2423/go-mitmproxy/cert"
 	"github.com/lqqyt2423/go-mitmproxy/internal/helper"
@@ -14,14 +15,24 @@ import (
 )
 
 type Options struct {
-	Debug             int
-	Addr              string
-	StreamLargeBodies int64 // 当请求或响应体大于此字节时，转为 stream 模式
-	SslInsecure       bool
-	CaRootPath        string
-	NewCaFunc         func() (cert.CA, error) //创建 Ca 的函数
-	Upstream          string
-	LogFilePath       string // Path to write logs to file
+	Debug               int
+	Addr                string
+	StreamLargeBodies   int64 // 当请求或响应体大于此字节时，转为 stream 模式
+	SslInsecure         bool
+	CaRootPath          string
+	NewCaFunc           func() (cert.CA, error) //创建 Ca 的函数
+	Upstream            string
+	AcceptOriginRequest func(*http.Request) bool
+	RejectRequest       func(*http.Request) bool
+	OnClientTLSFailure  func(host string, conn net.Conn, err error)
+	ServeSocks5         func(net.Conn)
+	ServeLocalTLS       func(net.Conn)
+	LogFilePath         string // Path to write logs to file
+	DialContext         func(context.Context, string, string) (net.Conn, error)
+	ReadHeaderTimeout   time.Duration
+	IdleTimeout         time.Duration
+	MaxHeaderBytes      int
+	MaxHTTP2Streams     uint32
 }
 
 type Proxy struct {
@@ -66,24 +77,43 @@ func (proxy *Proxy) AddAddon(addon Addon) {
 }
 
 func (proxy *Proxy) Start() error {
-	go func() {
-		if err := proxy.attacker.start(); err != nil {
-			log.Error(err)
-		}
-	}()
+	proxy.startAttacker()
 	return proxy.entry.start()
 }
 
+// Serve accepts connections from a caller-owned transport.
+func (proxy *Proxy) Serve(listener net.Listener) error {
+	proxy.startAttacker()
+	return proxy.entry.serve(listener)
+}
+
+func (proxy *Proxy) startAttacker() {
+	go func() {
+		if err := proxy.attacker.start(); err != nil && err != http.ErrServerClosed && err != net.ErrClosed {
+			log.Error(err)
+		}
+	}()
+}
+
 func (proxy *Proxy) Close() error {
+	_ = proxy.attacker.server.Close()
+	_ = proxy.attacker.listener.Close()
+	proxy.attacker.client.CloseIdleConnections()
 	return proxy.entry.close()
 }
 
 func (proxy *Proxy) Shutdown(ctx context.Context) error {
+	defer proxy.attacker.listener.Close()
+	defer proxy.attacker.client.CloseIdleConnections()
+	defer proxy.attacker.server.Close()
 	return proxy.entry.shutdown(ctx)
 }
 
 func (proxy *Proxy) GetCertificate() x509.Certificate {
-	return *proxy.attacker.ca.GetRootCA()
+	if root := proxy.attacker.ca.GetRootCA(); root != nil {
+		return *root
+	}
+	return x509.Certificate{}
 }
 
 func (proxy *Proxy) GetCertificateByCN(commonName string) (*tls.Certificate, error) {
@@ -121,14 +151,15 @@ func (proxy *Proxy) getUpstreamConn(ctx context.Context, req *http.Request) (net
 	if err != nil {
 		return nil, err
 	}
-	var conn net.Conn
 	address := helper.CanonicalAddr(req.URL)
-	if proxyUrl != nil {
-		conn, err = helper.GetProxyConn(ctx, proxyUrl, address, proxy.Opts.SslInsecure)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	dial := proxy.Opts.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
 	}
-	return conn, err
+	if proxyUrl != nil {
+		return helper.GetProxyConn(ctx, proxyUrl, address, proxy.Opts.SslInsecure, dial)
+	}
+	return dial(ctx, "tcp", address)
 }
 
 func (proxy *Proxy) SetAuthProxy(fn func(res http.ResponseWriter, req *http.Request) (bool, error)) {

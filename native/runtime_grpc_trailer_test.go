@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"bytes"
@@ -17,6 +17,7 @@ import (
 func TestHTTP2GRPCTrailersReachClientAndCapture(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	installTestCaptureRoot(t)
 	for _, status := range []string{"0", "1", "13"} {
 		t.Run(status, func(t *testing.T) {
 			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +115,7 @@ func TestProxyGRPCFullDuplexBeforeRequestEOF(t *testing.T) {
 		t.Run(fmt.Sprint(cancelEarly), func(t *testing.T) {
 			resetProxyStateForTest()
 			t.Cleanup(resetProxyStateForTest)
+			installTestCaptureRoot(t)
 			frame := []byte{0, 0, 0, 0, 2, 8, 1}
 			serverDone := make(chan struct{})
 			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

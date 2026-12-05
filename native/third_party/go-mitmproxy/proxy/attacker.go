@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/lqqyt2423/go-mitmproxy/cert"
 	"github.com/lqqyt2423/go-mitmproxy/internal/helper"
@@ -16,18 +17,31 @@ import (
 )
 
 type attackerListener struct {
-	connChan chan net.Conn
+	connChan  chan net.Conn
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func (l *attackerListener) accept(conn net.Conn) {
-	l.connChan <- conn
+	select {
+	case l.connChan <- conn:
+	case <-l.done:
+		_ = conn.Close()
+	}
 }
 
 func (l *attackerListener) Accept() (net.Conn, error) {
-	c := <-l.connChan
-	return c, nil
+	select {
+	case conn := <-l.connChan:
+		return conn, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
 }
-func (l *attackerListener) Close() error   { return nil }
+func (l *attackerListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return nil
+}
 func (l *attackerListener) Addr() net.Addr { return nil }
 
 type attackerConn struct {
@@ -56,6 +70,7 @@ func newAttacker(proxy *Proxy) (*attacker, error) {
 		client: &http.Client{
 			Transport: &http.Transport{
 				Proxy:              proxy.realUpstreamProxy(),
+				DialContext:        proxy.Opts.DialContext,
 				ForceAttemptHTTP2:  true,
 				DisableCompression: true, // To get the original response from the server, set Transport.DisableCompression to true.
 				TLSClientConfig: &tls.Config{
@@ -70,18 +85,26 @@ func newAttacker(proxy *Proxy) (*attacker, error) {
 		},
 		listener: &attackerListener{
 			connChan: make(chan net.Conn),
+			done:     make(chan struct{}),
 		},
 	}
 
 	a.server = &http.Server{
-		Handler: a,
+		Handler:           a,
+		ReadHeaderTimeout: proxy.Opts.ReadHeaderTimeout,
+		IdleTimeout:       proxy.Opts.IdleTimeout,
+		MaxHeaderBytes:    proxy.Opts.MaxHeaderBytes,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, connContextKey, c.(*attackerConn).connCtx)
 		},
 	}
 
+	streams := proxy.Opts.MaxHTTP2Streams
+	if streams == 0 {
+		streams = 100
+	}
 	a.h2Server = &http2.Server{
-		MaxConcurrentStreams: 100, // todo: wait for remote server setting
+		MaxConcurrentStreams: streams,
 		NewWriteScheduler:    func() http2.WriteScheduler { return http2.NewPriorityWriteScheduler(nil) },
 	}
 
@@ -140,18 +163,18 @@ func (a *attacker) serveConn(clientTlsConn *tls.Conn, connCtx *ConnContext) {
 }
 
 func (a *attacker) ServeHTTP(res http.ResponseWriter, req *http.Request) {
-	if strings.EqualFold(req.Header.Get("Connection"), "Upgrade") && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
-		// wss
-		defaultWebSocket.wss(res, req)
-		return
-	}
-
 	if req.URL.Scheme == "" {
 		req.URL.Scheme = "https"
 	}
 	if req.URL.Host == "" {
 		req.URL.Host = req.Host
 	}
+	if strings.EqualFold(req.Header.Get("Connection"), "Upgrade") && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+		// wss
+		defaultWebSocket.wss(res, req, a.proxy)
+		return
+	}
+
 	a.attack(res, req)
 }
 
@@ -291,7 +314,7 @@ func (a *attacker) httpsDial(ctx context.Context, req *http.Request) (net.Conn, 
 	return serverConn.Conn, nil
 }
 
-func (a *attacker) httpsTlsDial(ctx context.Context, cconn net.Conn, conn net.Conn) {
+func (a *attacker) httpsTlsDial(ctx context.Context, cconn net.Conn, conn net.Conn, target string) {
 	connCtx := cconn.(*wrapClientConn).connCtx
 	log := log.WithFields(log.Fields{
 		"in":   "Proxy.attacker.httpsTlsDial",
@@ -321,7 +344,7 @@ func (a *attacker) httpsTlsDial(ctx context.Context, cconn net.Conn, conn net.Co
 				}
 			}
 
-			c, err := a.ca.GetCert(chi.ServerName)
+			c, err := a.ca.GetCert(interceptCertificateName(chi, target))
 			if err != nil {
 				return nil, err
 			}
@@ -335,6 +358,9 @@ func (a *attacker) httpsTlsDial(ctx context.Context, cconn net.Conn, conn net.Co
 	})
 	go func() {
 		if err := clientTlsConn.HandshakeContext(ctx); err != nil {
+			if report := a.proxy.Opts.OnClientTLSFailure; report != nil {
+				report(connCtx.ServerConn.Address, cconn, err)
+			}
 			errChan1 <- err
 			return
 		}
@@ -386,7 +412,7 @@ func (a *attacker) httpsLazyAttack(ctx context.Context, cconn net.Conn, req *htt
 		SessionTicketsDisabled: true, // 设置此值为 true ，确保每次都会调用下面的 GetConfigForClient 方法
 		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
 			connCtx.ClientConn.clientHello = chi
-			c, err := a.ca.GetCert(chi.ServerName)
+			c, err := a.ca.GetCert(interceptCertificateName(chi, req.Host))
 			if err != nil {
 				return nil, err
 			}
@@ -398,6 +424,9 @@ func (a *attacker) httpsLazyAttack(ctx context.Context, cconn net.Conn, req *htt
 		},
 	})
 	if err := clientTlsConn.HandshakeContext(ctx); err != nil {
+		if report := a.proxy.Opts.OnClientTLSFailure; report != nil {
+			report(req.Host, cconn, err)
+		}
 		cconn.Close()
 		log.Error(err)
 		return
@@ -406,6 +435,16 @@ func (a *attacker) httpsLazyAttack(ctx context.Context, cconn net.Conn, req *htt
 	// will go to attacker.ServeHTTP
 	a.initHttpsDialFn(req)
 	a.serveConn(clientTlsConn, connCtx)
+}
+
+func interceptCertificateName(hello *tls.ClientHelloInfo, target string) string {
+	if hello.ServerName != "" {
+		return hello.ServerName
+	}
+	if host, _, err := net.SplitHostPort(target); err == nil {
+		return host
+	}
+	return target
 }
 
 func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
@@ -476,6 +515,9 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 	f.Request = newRequest(req)
 	f.ConnContext = req.Context().Value(connContextKey).(*ConnContext)
 	defer f.finish()
+	if req.Close {
+		f.ConnContext.closeAfterResponse.Store(true)
+	}
 
 	f.ConnContext.FlowCount.Add(1)
 
@@ -576,7 +618,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 	}
 
 	if proxyRes.Close {
-		f.ConnContext.closeAfterResponse = true
+		f.ConnContext.closeAfterResponse.Store(true)
 	}
 
 	defer proxyRes.Body.Close()

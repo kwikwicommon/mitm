@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"bufio"
@@ -69,6 +69,8 @@ type runtimeGateway struct {
 	gatewayCert    *tls.Certificate
 	httpTransport  *http.Transport
 	http3Transport *http3.Transport
+	outboundDial   func(context.Context, string, string) (net.Conn, error)
+	interceptTLS   bool
 }
 
 func newRequestTimingTracker() *requestTimingTracker {
@@ -265,24 +267,34 @@ func formatOptionalTimestamp(value time.Time) string {
 }
 
 func (g *runtimeGateway) start() (string, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.server != nil {
-		return g.address, nil
-	}
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", fmt.Errorf("failed to start runtime gateway listener: %w", err)
 	}
+	return g.startWithListener(listener, nil, true)
+}
 
+func (g *runtimeGateway) startWithListener(listener net.Listener, outboundDial func(context.Context, string, string) (net.Conn, error), interceptTLS bool) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.server != nil {
+		_ = listener.Close()
+		if outboundDial != nil || g.outboundDial != nil {
+			return "", fmt.Errorf("another runtime gateway is already running")
+		}
+		return g.address, nil
+	}
+
+	serverContext := withRuntimeEventConsumer(context.Background(), captureRuntimeEventConsumer())
 	certificate, err := generateRuntimeGatewayCertificate()
 	if err != nil {
 		_ = listener.Close()
 		return "", fmt.Errorf("failed to generate runtime gateway certificate: %w", err)
 	}
 	g.gatewayCert = &certificate
+	g.outboundDial = outboundDial
+	g.interceptTLS = interceptTLS
 
 	g.httpTransport = &http.Transport{
 		Proxy:                 g.resolveExternalUpstreamProxy,
@@ -307,9 +319,18 @@ func (g *runtimeGateway) start() (string, error) {
 	g.server = &http.Server{
 		Handler:           http.HandlerFunc(g.serveHTTP),
 		ReadHeaderTimeout: 30 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return serverContext },
 	}
 	g.listener = listener
 	g.address = "http://" + listener.Addr().String()
+	if outboundDial != nil {
+		g.address = "http://" + mobileGatewayAuthority
+		g.httpTransport.MaxIdleConns = 16
+		g.httpTransport.MaxIdleConnsPerHost = 2
+		g.httpTransport.MaxResponseHeaderBytes = 32 << 10
+		g.server.MaxHeaderBytes = 32 << 10
+		g.server.IdleTimeout = 30 * time.Second
+	}
 
 	go func(server *http.Server, ln net.Listener) {
 		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
@@ -317,6 +338,9 @@ func (g *runtimeGateway) start() (string, error) {
 		}
 	}(g.server, listener)
 
+	if outboundDial != nil {
+		return g.address, nil
+	}
 	if err := waitForHTTPServer(listener.Addr().String()); err != nil {
 		_ = g.server.Close()
 		g.closeTransports()
@@ -343,7 +367,12 @@ func (g *runtimeGateway) stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	_ = server.Shutdown(ctx)
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
+	if program := activePolicy.Load(); program != nil {
+		program.transports.stop()
+	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -355,6 +384,7 @@ func (g *runtimeGateway) stop() {
 	g.listener = nil
 	g.address = ""
 	g.gatewayCert = nil
+	g.outboundDial = nil
 	log.Printf("[PROXY] runtime gateway stopped")
 }
 
@@ -399,8 +429,15 @@ func (g *runtimeGateway) serveHTTP(res http.ResponseWriter, req *http.Request) {
 		http.Error(res, "runtime gateway requires absolute URLs", http.StatusBadRequest)
 		return
 	}
+	req = req.WithContext(contextWithPolicy(req.Context(), policyForGatewayRequest(req)))
+	silent := gatewayRuleWithPolicy(req.Context(), req.URL.Host).Action == "silent"
 
-	requestBody, err := readGatewayRequestBody(req)
+	var requestBody []byte
+	var err error
+	streaming := shouldStreamGatewayRequest(req)
+	if !streaming {
+		requestBody, err = readGatewayRequestBody(req)
+	}
 	if err != nil {
 		statusCode := http.StatusBadGateway
 		if isGatewayBodyLimitError(err) {
@@ -414,48 +451,74 @@ func (g *runtimeGateway) serveHTTP(res http.ResponseWriter, req *http.Request) {
 	if requestHost == "" {
 		requestHost = req.Host
 	}
-	if err := applyRequestThrottleWithContext(req.Context(), len(requestBody), trace, requestHost); err != nil {
-		http.Error(res, err.Error(), http.StatusBadGateway)
-		return
+	if !silent {
+		requestLength := len(requestBody)
+		if streaming {
+			requestLength = int(max(0, min(req.ContentLength, int64(gatewayBodyLimit()))))
+		}
+		if err := applyRequestThrottleWithContext(req.Context(), requestLength, trace, requestHost); err != nil {
+			http.Error(res, err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 
 	requestID := requestIDFromHeader(req.Header.Get(forcesniffRequestIDHeader))
 	upstreamReq := cloneGatewayRequest(req, requestBody)
-	upstreamReq = applyReverseProxyRule(upstreamReq)
+	if streaming {
+		upstreamReq.Body = req.Body
+		upstreamReq.GetBody = nil
+		upstreamReq.ContentLength = req.ContentLength
+	}
+	if silent {
+		upstreamReq = applyLocalReverseProxyEntry(upstreamReq)
+	} else {
+		upstreamReq = applyReverseProxyRule(upstreamReq)
+	}
 	resp, usedProtocol, tlsInfo, timing, err := g.roundTrip(upstreamReq, trace)
 	if err != nil {
 		log.Printf("[PROXY] runtime gateway round trip failed for %s: %v", req.URL.String(), err)
-		http.Error(res, err.Error(), http.StatusBadGateway)
-		return
-	}
-	if err := rewriteSSEResponse(resp, requestID); err != nil {
-		_ = resp.Body.Close()
-		log.Printf("[PROXY] runtime gateway SSE rewrite failed for %s: %v", req.URL.String(), err)
-		http.Error(res, err.Error(), http.StatusBadGateway)
-		return
-	}
-	if err := applyResponseThrottleWithContext(req.Context(), resp, trace, requestHost); err != nil {
-		_ = resp.Body.Close()
+		if !silent {
+			setUpstreamFailureHeader(res.Header(), requestID, err)
+			if encoded := encodeTimingMetadata(timing); encoded != "" {
+				res.Header().Set(forcesniffUpstreamTimingHeader, encoded)
+			}
+		}
 		http.Error(res, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+	filterHTTP3Advertisement(requestHost, resp.Header)
+	if !silent {
+		if err := rewriteSSEResponseWithContext(req.Context(), resp, requestID); err != nil {
+			log.Printf("[PROXY] runtime gateway SSE rewrite failed for %s: %v", req.URL.String(), err)
+			http.Error(res, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if err := applyResponseThrottleWithContext(req.Context(), resp, trace, requestHost); err != nil {
+			http.Error(res, err.Error(), http.StatusBadGateway)
+			return
+		}
+	}
 
+	clearUpstreamFailureHeader(resp.Header)
+	clearUpstreamFailureHeader(resp.Trailer)
 	copyHeader(res.Header(), resp.Header)
-	if usedProtocol != "" {
+	if !silent && usedProtocol != "" {
 		res.Header().Set(forcesniffUpstreamProtocolHeader, usedProtocol)
 	}
-	if tlsInfo != nil {
+	if !silent && tlsInfo != nil {
 		if encoded := encodeTLSInfoMetadata(tlsInfo); encoded != "" {
 			res.Header().Set(forcesniffUpstreamTLSInfoHeader, encoded)
 		}
 	}
-	if timing != nil {
+	if !silent && timing != nil {
 		if encoded := encodeTimingMetadata(timing); encoded != "" {
 			res.Header().Set(forcesniffUpstreamTimingHeader, encoded)
 		}
 	}
-	setResponseTrafficPolicyHeader(res.Header(), trace)
+	if !silent {
+		setResponseTrafficPolicyHeader(res.Header(), trace)
+	}
 
 	for name := range resp.Trailer {
 		res.Header().Add("Trailer", name)
@@ -500,13 +563,22 @@ func (g *runtimeGateway) serveConnect(res http.ResponseWriter, req *http.Request
 		reader: reader,
 	}
 
-	if shouldBypassSSL(req.Host) {
+	ctx := req.Context()
+	req = req.WithContext(contextWithPolicy(ctx, policyForGatewayRequest(req)))
+	g.mu.Lock()
+	interceptTLS := g.interceptTLS
+	g.mu.Unlock()
+	bypassSSL := !interceptTLS || !CaptureCertificateAvailable() || gatewayBypassesSSLWithPolicy(req.Context(), req.Host)
+	passthrough := func() {
 		targetConn, err := dialConnectTarget(req.Context(), targetAddress)
 		if err != nil {
 			clientConn.Close()
 			return
 		}
 		go transferBidirectional(streamConn, targetConn)
+	}
+	if gatewayRuleWithPolicy(req.Context(), req.Host).Action == "silent" {
+		passthrough()
 		return
 	}
 
@@ -514,18 +586,35 @@ func (g *runtimeGateway) serveConnect(res http.ResponseWriter, req *http.Request
 	peek, err := reader.Peek(3)
 	_ = clientConn.SetReadDeadline(time.Time{})
 	if err != nil {
+		if bypassSSL {
+			passthrough()
+			return
+		}
 		clientConn.Close()
 		return
 	}
+	if bypassSSL {
+		if looksLikeTLS(peek) {
+			passthrough()
+			return
+		}
+		var httpRequest bool
+		reader, httpRequest = sniffHTTPConnectRequest(reader)
+		streamConn.reader = reader
+		if !httpRequest {
+			passthrough()
+			return
+		}
+	}
 
 	if looksLikeTLS(peek) {
-		if err := g.serveTLSConnect(streamConn, targetAddress); err != nil {
+		if err := g.serveTLSConnect(ctx, streamConn, targetAddress); err != nil {
 			log.Printf("[PROXY] runtime gateway TLS connect failed for %s: %v", targetAddress, err)
 		}
 		return
 	}
 
-	if err := g.serveHTTPStream(streamConn, targetAddress, "http"); err != nil {
+	if err := g.serveHTTPStream(ctx, streamConn, targetAddress, "http"); err != nil {
 		log.Printf("[PROXY] runtime gateway HTTP connect failed for %s: %v", targetAddress, err)
 	}
 }
@@ -539,21 +628,49 @@ func (g *runtimeGateway) roundTrip(
 		return nil, "", nil, nil, err
 	}
 
+	var release func()
+	if program := policyFromContext(req.Context()); program != nil {
+		var entry *policyTransports
+		entry, release = program.transports.acquire(httpTransport, http3Transport)
+		httpTransport, http3Transport = entry.http, entry.http3
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+	}
+	attachLease := func(response *http.Response) {
+		if release != nil && response.Body != nil {
+			response.Body = &policyTransportBody{ReadCloser: response.Body, release: release}
+			release = nil
+		}
+	}
 	ctx := withTrafficPolicyTrace(req.Context(), trace)
-	if http3Transport != nil && g.shouldUseHTTP3(req) {
+	if http3Transport != nil && g.shouldUseHTTP3(req) &&
+		(req.Body == nil || req.Body == http.NoBody || req.GetBody != nil || req.ContentLength == 0) {
 		http3Req, err := rewindGatewayRequest(req)
 		if err != nil {
 			return nil, "", nil, nil, err
 		}
 		http3Tracker := newRequestTimingTracker()
+		traceContext := context.WithValue(ctx, requestTimingContextKey{}, http3Tracker)
 		http3Req = http3Req.WithContext(
-			context.WithValue(ctx, requestTimingContextKey{}, http3Tracker),
+			httptrace.WithClientTrace(traceContext, http3Tracker.clientTrace()),
 		)
 		resp, err := http3Transport.RoundTrip(http3Req)
 		if err == nil {
+			attachLease(resp)
 			protocol := resolveUpstreamProtocol(resp.Proto, "HTTP/3")
 			http3Tracker.markFirstResponseByte(time.Now())
 			return resp, protocol, extractTLSInfo(resp.TLS), http3Tracker.snapshot(protocol), nil
+		}
+		http3Tracker.mu.Lock()
+		connectionEstablished := !http3Tracker.gotConnAt.IsZero()
+		http3Tracker.mu.Unlock()
+		// GotConn runs before the HTTP/3 request stream can send headers. After
+		// that point an error cannot prove the origin did not process the request.
+		if connectionEstablished || req.Context().Err() != nil {
+			return nil, "HTTP/3", nil, http3Tracker.snapshot("HTTP/3"), err
 		}
 		log.Printf("[PROXY] HTTP/3 upstream fallback for %s: %v", req.URL.String(), err)
 	}
@@ -567,8 +684,9 @@ func (g *runtimeGateway) roundTrip(
 	httpReq = httpReq.WithContext(httptrace.WithClientTrace(traceContext, tracker.clientTrace()))
 	resp, err := httpTransport.RoundTrip(httpReq)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, tracker.snapshot(""), err
 	}
+	attachLease(resp)
 	protocol := resolveUpstreamProtocol(resp.Proto, "")
 	return resp, protocol, extractTLSInfo(resp.TLS), tracker.snapshot(protocol), nil
 }
@@ -594,6 +712,9 @@ func rewindGatewayRequest(req *http.Request) (*http.Request, error) {
 }
 
 func (g *runtimeGateway) shouldUseHTTP3(req *http.Request) bool {
+	if req.URL != nil && http3RequiresTCP(req.URL.Host) {
+		return false
+	}
 	if req.Body != nil && req.GetBody == nil {
 		return false
 	}
@@ -604,23 +725,12 @@ func (g *runtimeGateway) shouldUseHTTP3(req *http.Request) bool {
 		return false
 	}
 
-	upstreamProxyMutex.RLock()
-	hasExternalUpstream := strings.TrimSpace(upstreamProxyURL) != ""
-	upstreamProxyMutex.RUnlock()
-	return !hasExternalUpstream
+	proxy, err := externalProxyForRequest(req)
+	return err == nil && proxy == nil
 }
 
 func (g *runtimeGateway) resolveExternalUpstreamProxy(req *http.Request) (*url.URL, error) {
-	upstreamProxyMutex.RLock()
-	rawURL := strings.TrimSpace(upstreamProxyURL)
-	upstreamProxyMutex.RUnlock()
-	if rawURL == "" {
-		return nil, nil
-	}
-	if hostBypassesUpstreamProxy(upstreamRequestHost(req)) {
-		return nil, nil
-	}
-	return url.Parse(rawURL)
+	return externalProxyForRequest(req)
 }
 
 func upstreamRequestHost(req *http.Request) string {
@@ -639,7 +749,7 @@ func upstreamRequestHost(req *http.Request) string {
 }
 
 func (g *runtimeGateway) dialTCPContext(ctx context.Context, network string, address string) (net.Conn, error) {
-	resolved := trafficPolicyEngine.ResolveDialAddress(address, trafficPolicyTraceFromContext(ctx))
+	resolved := engineForContext(ctx).ResolveDialAddress(address, trafficPolicyTraceFromContext(ctx))
 	tracker := requestTimingTrackerFromContext(ctx)
 	if tracker != nil {
 		tracker.markConnectStart(time.Now())
@@ -658,7 +768,7 @@ func (g *runtimeGateway) dialTLSContext(
 	network string,
 	address string,
 ) (net.Conn, error) {
-	resolved := trafficPolicyEngine.ResolveDialAddress(address, trafficPolicyTraceFromContext(ctx))
+	resolved := engineForContext(ctx).ResolveDialAddress(address, trafficPolicyTraceFromContext(ctx))
 	tracker := requestTimingTrackerFromContext(ctx)
 	if tracker != nil {
 		tracker.markConnectStart(time.Now())
@@ -673,7 +783,7 @@ func (g *runtimeGateway) dialTLSContext(
 		return nil, err
 	}
 
-	clientCertificate, err := resolveClientCertificate(resolved.ServerName)
+	clientCertificate, err := resolvePublishedClientCertificate(ctx, resolved.ServerName)
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, err
@@ -704,22 +814,31 @@ func (g *runtimeGateway) dialQUICContext(
 	tlsConfig *tls.Config,
 	quicConfig *quic.Config,
 ) (*quic.Conn, error) {
-	resolved := trafficPolicyEngine.ResolveDialAddress(address, trafficPolicyTraceFromContext(ctx))
+	resolved := engineForContext(ctx).ResolveDialAddress(address, trafficPolicyTraceFromContext(ctx))
 	clonedTLSConfig := tlsConfig.Clone()
 	if clonedTLSConfig.ServerName == "" {
 		clonedTLSConfig.ServerName = resolved.ServerName
 	}
-	clientCertificate, err := resolveClientCertificate(clonedTLSConfig.ServerName)
+	clientCertificate, err := resolvePublishedClientCertificate(ctx, clonedTLSConfig.ServerName)
 	if err != nil {
 		return nil, err
 	}
 	clonedTLSConfig.Certificates = nonNilCertificates(clientCertificate)
 	dialCtx, cancel := contextWithDefaultTimeout(ctx, runtimeGatewayDialTimeout)
 	defer cancel()
+	g.mu.Lock()
+	outbound := g.outboundDial
+	g.mu.Unlock()
+	if outbound != nil {
+		return dialProtectedQUIC(dialCtx, outbound, resolved.ResolvedAddress, clonedTLSConfig, quicConfig)
+	}
+	if deviceCaptureRuntime() {
+		return nil, fmt.Errorf("the protected device gateway is unavailable")
+	}
 	return quic.DialAddr(dialCtx, resolved.ResolvedAddress, clonedTLSConfig, quicConfig)
 }
 
-func (g *runtimeGateway) serveTLSConnect(conn net.Conn, targetAddress string) error {
+func (g *runtimeGateway) serveTLSConnect(ctx context.Context, conn net.Conn, targetAddress string) error {
 	certificate, err := g.currentGatewayCertificate()
 	if err != nil {
 		return err
@@ -735,10 +854,10 @@ func (g *runtimeGateway) serveTLSConnect(conn net.Conn, targetAddress string) er
 		return err
 	}
 
-	return g.serveHTTPStream(tlsConn, targetAddress, "https")
+	return g.serveHTTPStream(ctx, tlsConn, targetAddress, "https")
 }
 
-func (g *runtimeGateway) serveHTTPStream(conn net.Conn, targetAddress string, scheme string) error {
+func (g *runtimeGateway) serveHTTPStream(ctx context.Context, conn net.Conn, targetAddress string, scheme string) error {
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
@@ -753,14 +872,21 @@ func (g *runtimeGateway) serveHTTPStream(conn net.Conn, targetAddress string, sc
 			return err
 		}
 
+		req = req.WithContext(ctx)
+		req = req.WithContext(contextWithPolicy(ctx, policyForGatewayRequest(req)))
 		if isWebSocketUpgrade(req.Header) {
 			return g.serveWebSocketUpgrade(conn, reader, req, targetAddress, scheme)
 		}
 
-		requestBody, readErr := readGatewayRequestBody(req)
-		if readErr != nil {
-			writeGatewayError(writer, readErr)
-			return readErr
+		var requestBody []byte
+		streaming := shouldStreamGatewayRequest(req)
+		if !streaming {
+			var readErr error
+			requestBody, readErr = readGatewayRequestBody(req)
+			if readErr != nil {
+				writeGatewayError(writer, readErr)
+				return readErr
+			}
 		}
 		trace := newTrafficPolicyTrace()
 		if err := applyRequestThrottleWithContext(req.Context(), len(requestBody), trace, targetAddress); err != nil {
@@ -770,13 +896,26 @@ func (g *runtimeGateway) serveHTTPStream(conn net.Conn, targetAddress string, sc
 
 		requestID := requestIDFromHeader(req.Header.Get(forcesniffRequestIDHeader))
 		upstreamReq := buildStreamRequest(req, targetAddress, scheme, requestBody)
+		if streaming {
+			upstreamReq.Body = req.Body
+			upstreamReq.GetBody = nil
+			upstreamReq.ContentLength = req.ContentLength
+		}
 		upstreamReq = applyReverseProxyRule(upstreamReq)
 		resp, usedProtocol, tlsInfo, timing, roundTripErr := g.roundTrip(upstreamReq, trace)
 		if roundTripErr != nil {
-			writeGatewayError(writer, roundTripErr)
+			diagnostics := make(http.Header)
+			setUpstreamFailureHeader(diagnostics, requestID, roundTripErr)
+			if encoded := encodeTimingMetadata(timing); encoded != "" {
+				diagnostics.Set(forcesniffUpstreamTimingHeader, encoded)
+			}
+			writeGatewayError(writer, roundTripErr, diagnostics)
 			return roundTripErr
 		}
-		if err := rewriteSSEResponse(resp, requestID); err != nil {
+		clearUpstreamFailureHeader(resp.Header)
+		clearUpstreamFailureHeader(resp.Trailer)
+		filterHTTP3Advertisement(targetAddress, resp.Header)
+		if err := rewriteSSEResponseWithContext(req.Context(), resp, requestID); err != nil {
 			_ = resp.Body.Close()
 			writeGatewayError(writer, err)
 			return err
@@ -850,6 +989,11 @@ func isGatewayBodyLimitError(err error) bool {
 	return ok
 }
 
+func shouldStreamGatewayRequest(req *http.Request) bool {
+	return inProcessCapture.Load() && req.Body != nil && req.Body != http.NoBody &&
+		(req.ContentLength < 0 || req.ContentLength > int64(gatewayBodyLimit()))
+}
+
 func readGatewayRequestBody(req *http.Request) ([]byte, error) {
 	if req != nil && isStreamingGRPCHeader(req.Header) {
 		return nil, nil
@@ -859,17 +1003,17 @@ func readGatewayRequestBody(req *http.Request) ([]byte, error) {
 	}
 	defer req.Body.Close()
 
-	if req.ContentLength > maxGatewayBufferedRequestBodySize {
-		return nil, gatewayBodyLimitError{sizeLimit: maxGatewayBufferedRequestBodySize}
+	if req.ContentLength > int64(gatewayBodyLimit()) {
+		return nil, gatewayBodyLimitError{sizeLimit: int64(gatewayBodyLimit())}
 	}
 
-	limitedReader := io.LimitReader(req.Body, maxGatewayBufferedRequestBodySize+1)
+	limitedReader := io.LimitReader(req.Body, int64(gatewayBodyLimit())+1)
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read upstream request body: %w", err)
 	}
-	if len(body) > maxGatewayBufferedRequestBodySize {
-		return nil, gatewayBodyLimitError{sizeLimit: maxGatewayBufferedRequestBodySize}
+	if len(body) > gatewayBodyLimit() {
+		return nil, gatewayBodyLimitError{sizeLimit: int64(gatewayBodyLimit())}
 	}
 	return body, nil
 }
@@ -996,6 +1140,7 @@ func stripGatewayHopByHopHeaders(header http.Header) {
 }
 
 func stripForceSniffRequestHeaders(header http.Header) {
+	header.Del(forcesniffTunnelDeviceHeader)
 	header.Del(forcesniffRequestIDHeader)
 	header.Del(forcesniffRequestActionHeader)
 	header.Del(forcesniffTrafficPolicyHeader)
@@ -1046,19 +1191,15 @@ func looksLikeTLS(buf []byte) bool {
 }
 
 func dialConnectTarget(ctx context.Context, address string) (net.Conn, error) {
-	upstreamProxyMutex.RLock()
-	rawURL := strings.TrimSpace(upstreamProxyURL)
-	upstreamProxyMutex.RUnlock()
-	if rawURL == "" {
-		resolvedAddress, _ := resolveDialAddress(address)
+	proxyURL, err := externalProxyForRequest((&http.Request{URL: &url.URL{Host: address}}).WithContext(normalizeContext(ctx)))
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == nil {
+		resolvedAddress := engineForContext(ctx).ResolveDialAddress(address, nil).ResolvedAddress
 		dialCtx, cancel := contextWithDefaultTimeout(ctx, runtimeGatewayDialTimeout)
 		defer cancel()
 		return runtimeProxyGateway.dialGuardedTCP(dialCtx, "tcp", resolvedAddress)
-	}
-
-	proxyURL, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
 	}
 
 	switch strings.ToLower(proxyURL.Scheme) {
@@ -1187,7 +1328,7 @@ func resolveUpstreamProtocol(proto string, fallback string) string {
 	return fallback
 }
 
-func writeGatewayError(writer *bufio.Writer, err error) {
+func writeGatewayError(writer *bufio.Writer, err error, extraHeaders ...http.Header) {
 	statusCode := http.StatusBadGateway
 	if isGatewayBodyLimitError(err) {
 		statusCode = http.StatusRequestEntityTooLarge
@@ -1203,6 +1344,9 @@ func writeGatewayError(writer *bufio.Writer, err error) {
 			"Connection":   []string{"close"},
 		},
 		Body: io.NopCloser(strings.NewReader(err.Error())),
+	}
+	for _, headers := range extraHeaders {
+		copyHeader(response.Header, headers)
 	}
 	_ = response.Write(writer)
 	_ = writer.Flush()

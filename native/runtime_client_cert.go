@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"crypto/tls"
@@ -23,10 +23,21 @@ type ClientCertificateRule struct {
 }
 
 func SetClientCertificateRules(rulesJSON string) error {
+	rules, err := compileClientCertificateRules(rulesJSON)
+	if err != nil {
+		return err
+	}
+	clientCertificateRulesMu.Lock()
+	clientCertificateRules = rules
+	clientCertificateRulesMu.Unlock()
+	return nil
+}
+
+func compileClientCertificateRules(rulesJSON string) ([]ClientCertificateRule, error) {
 	var rules []ClientCertificateRule
 	if strings.TrimSpace(rulesJSON) != "" {
 		if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -36,7 +47,7 @@ func SetClientCertificateRules(rulesJSON string) error {
 			continue
 		}
 		if !validClientCertificatePattern(rule.MatchHost) {
-			return fmt.Errorf("client_certificate_invalid_match_host: %q", rule.MatchHost)
+			return nil, fmt.Errorf("client_certificate_invalid_match_host: %q", rule.MatchHost)
 		}
 		if strings.TrimSpace(rule.MatchHost) == "" ||
 			strings.TrimSpace(rule.CertificatePath) == "" ||
@@ -47,7 +58,7 @@ func SetClientCertificateRules(rulesJSON string) error {
 		keyPath := strings.TrimSpace(rule.KeyPath)
 		certificate, err := tls.LoadX509KeyPair(certificatePath, keyPath)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rule.MatchHost = normalizeClientCertificateHost(rule.MatchHost)
 		rule.CertificatePath = certificatePath
@@ -56,17 +67,17 @@ func SetClientCertificateRules(rulesJSON string) error {
 		resolvedRules = append(resolvedRules, rule)
 	}
 
-	clientCertificateRulesMu.Lock()
-	clientCertificateRules = resolvedRules
-	clientCertificateRulesMu.Unlock()
-	return nil
+	return resolvedRules, nil
 }
 
 func resolveClientCertificate(serverName string) (*tls.Certificate, error) {
 	clientCertificateRulesMu.RLock()
 	rules := append([]ClientCertificateRule(nil), clientCertificateRules...)
 	clientCertificateRulesMu.RUnlock()
+	return selectClientCertificate(serverName, rules)
+}
 
+func selectClientCertificate(serverName string, rules []ClientCertificateRule) (*tls.Certificate, error) {
 	normalizedServerName := normalizeClientCertificateHost(serverName)
 	if normalizedServerName == "" {
 		return nil, nil

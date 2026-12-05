@@ -1,204 +1,212 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:ffi';
 
-import 'package:ffi/ffi.dart';
 import 'package:uni_ai_base/uni_ai_base.dart';
 
-typedef _AiEventNative = Void Function(Pointer<Char>);
+import 'proxy_runtime_transport.dart';
 
 class ForceSniffAiRunBridge implements AiRunBridge {
-  ForceSniffAiRunBridge(DynamicLibrary library)
-      : _init =
-            library.lookupFunction<Int32 Function(Int64), int Function(int)>(
-          'ForceSniffAiInitRuntime',
-        ),
-        _start = library.lookupFunction<Int32 Function(Pointer<Char>),
-            int Function(Pointer<Char>)>('ForceSniffAiStartRun'),
-        _cancel = library.lookupFunction<Int32 Function(Pointer<Char>),
-            int Function(Pointer<Char>)>('ForceSniffAiCancelRun'),
-        _continue = library.lookupFunction<
-            Int32 Function(Pointer<Char>, Pointer<Char>),
-            int Function(
-                Pointer<Char>, Pointer<Char>)>('ForceSniffAiContinueRun'),
-        _listModels = library.lookupFunction<
-            Pointer<Char> Function(Pointer<Char>),
-            Pointer<Char> Function(Pointer<Char>)>('ForceSniffAiListModels'),
-        _testProvider = library.lookupFunction<
-            Pointer<Char> Function(Pointer<Char>),
-            Pointer<Char> Function(Pointer<Char>)>('ForceSniffAiTestProvider'),
-        _shutdown = library.lookupFunction<Int32 Function(), int Function()>(
-          'ForceSniffAiShutdown',
-        ),
-        _free = library.lookupFunction<Void Function(Pointer<Char>),
-            void Function(Pointer<Char>)>('FreeCString');
+  ForceSniffAiRunBridge(this._transport);
 
-  final int Function(int) _init;
-  final int Function(Pointer<Char>) _start;
-  final int Function(Pointer<Char>) _cancel;
-  final int Function(Pointer<Char>, Pointer<Char>) _continue;
-  final Pointer<Char> Function(Pointer<Char>) _listModels;
-  final Pointer<Char> Function(Pointer<Char>) _testProvider;
-  final int Function() _shutdown;
-  final void Function(Pointer<Char>) _free;
-  final StreamController<AiRunEvent> _events =
-      StreamController<AiRunEvent>.broadcast();
-  NativeCallable<_AiEventNative>? _callback;
-  bool _initialized = false;
+  final ProxyRuntimeTransport _transport;
+  final StreamController<AiRunEvent> _events = StreamController.broadcast();
+  final Set<String> _runs = {};
+  Future<void>? _initializing;
+  Future<void>? _stopping;
+  Timer? _timer;
+  int? _generation;
+  bool _polling = false;
   bool _closed = false;
 
   @override
-  bool get isInitialized => _initialized;
+  bool get isInitialized => _generation != null && _timer != null && !_closed;
 
   @override
   Stream<AiRunEvent> get events => _events.stream;
 
   @override
-  Future<void> initialize() async {
-    if (_initialized) return;
+  Future<void> initialize() {
     if (_closed) {
-      throw StateError('ForceSniff AI bridge is closed.');
+      return Future.error(StateError('ForceSniff AI bridge is closed.'));
     }
-    final callback = NativeCallable<_AiEventNative>.listener(_onEvent);
-    final status = _init(callback.nativeFunction.address);
-    if (status != 0) {
-      callback.close();
-      throw AiRunBridgeException(
-        errorCode: _statusErrorCode(status),
-        message: 'Failed to initialize ForceSniff AI runtime: $status',
-      );
+    if (isInitialized) return Future.value();
+    return _initializing ??= _initialize().whenComplete(() {
+      _initializing = null;
+    });
+  }
+
+  Future<void> _initialize() async {
+    if (_generation != null) {
+      throw StateError('The ForceSniff AI event lane failed.');
     }
-    _callback = callback;
-    _initialized = true;
+    final generation = _transport.openEventLane('ai');
+    try {
+      await _command('initialize', generation: generation);
+    } catch (_) {
+      _transport.closeEventLane('ai', generation);
+      rethrow;
+    }
+    _generation = generation;
+    if (_closed) return;
+    _timer = Timer.periodic(const Duration(milliseconds: 12), (_) {
+      if (!_polling) unawaited(_poll(generation));
+    });
+  }
+
+  Future<void> _poll(int generation) async {
+    _polling = true;
+    try {
+      final batch = await _transport.drainEvents('ai', generation, limit: 32);
+      if (_closed ||
+          _generation != generation ||
+          batch.generation != generation) {
+        return;
+      }
+      for (final raw in batch.events) {
+        final event = AiRunEvent.fromJson(aiObjectMap(raw));
+        if (!_runs.contains(event.runId)) continue;
+        if (event.isTerminal) _runs.remove(event.runId);
+        _events.add(event);
+      }
+    } catch (_) {
+      if (!_closed && _generation == generation) {
+        _timer?.cancel();
+        _timer = null;
+        for (final run in _runs) {
+          _events.add(
+            AiRunEvent(
+              type: AiRunEventType.runFailed,
+              runId: run,
+              errorCode: AiRunErrorCodes.internal,
+              message: 'The native AI event channel became unavailable.',
+            ),
+          );
+        }
+        _runs.clear();
+        unawaited(_stopGeneration(generation).catchError((Object _) {}));
+      }
+    } finally {
+      _polling = false;
+    }
   }
 
   @override
   Future<void> startRun(AiRunRequest request) async {
-    _requireInitialized();
-    _callJson(_start, request.toJson());
-  }
-
-  @override
-  Future<void> cancelRun(String runId) async {
-    _requireInitialized();
-    _callString(_cancel, runId);
-  }
-
-  @override
-  Future<void> continueRun(
-    String runId,
-    AiApprovalDecision decision,
-  ) async {
-    _requireInitialized();
-    final runPointer = runId.toNativeUtf8();
-    final decisionPointer = jsonEncode(decision.toJson()).toNativeUtf8();
+    final generation = _requireGeneration();
+    if (!_runs.add(request.runId)) {
+      throw const AiRunBridgeException(
+        errorCode: AiRunErrorCodes.invalidRequest,
+        message: 'That AI run is already active.',
+      );
+    }
     try {
-      _checkStatus(_continue(runPointer.cast(), decisionPointer.cast()));
-    } finally {
-      malloc.free(runPointer);
-      malloc.free(decisionPointer);
+      await _command(
+        'start_run',
+        payload: {'request': request.toJson()},
+        generation: generation,
+      );
+    } catch (_) {
+      _runs.remove(request.runId);
+      rethrow;
     }
   }
 
   @override
+  Future<void> cancelRun(String runId) async {
+    await _command(
+      'cancel_run',
+      payload: {'runId': runId},
+      generation: _requireGeneration(),
+    );
+  }
+
+  @override
+  Future<void> continueRun(String runId, AiApprovalDecision decision) async {
+    await _command(
+      'continue_run',
+      payload: {'runId': runId, 'decision': decision.toJson()},
+      generation: _requireGeneration(),
+    );
+  }
+
+  @override
   Future<List<AiModelInfo>> listModels(AiProviderConfig provider) async {
-    final data = _callResult(_listModels, provider.toJson());
-    return aiMapList(data).map(AiModelInfo.fromJson).toList(growable: false);
+    final result = await _command(
+      'list_models',
+      payload: {'provider': provider.toJson()},
+    );
+    return aiMapList(result).map(AiModelInfo.fromJson).toList(growable: false);
   }
 
   @override
   Future<AiProviderTestResult> testProvider(AiProviderConfig provider) async {
-    final data = _callResult(_testProvider, provider.toJson());
-    return AiProviderTestResult.fromJson(aiObjectMap(data));
+    final result = await _command(
+      'test_provider',
+      payload: {'provider': provider.toJson()},
+    );
+    return AiProviderTestResult.fromJson(aiObjectMap(result));
   }
 
   @override
   Future<void> shutdown() async {
     if (_closed) return;
-    if (_initialized) {
-      _checkStatus(_shutdown());
-      _initialized = false;
-    }
-    _callback?.close();
-    _callback = null;
     _closed = true;
-    await _events.close();
-  }
-
-  void _onEvent(Pointer<Char> pointer) {
-    if (pointer == nullptr) return;
+    _timer?.cancel();
+    _timer = null;
     try {
-      final decoded = jsonDecode(pointer.cast<Utf8>().toDartString());
-      if (decoded is Map && !_events.isClosed) {
-        _events.add(AiRunEvent.fromJson(aiObjectMap(decoded)));
+      try {
+        await _initializing;
+      } catch (_) {
+        // The startup caller receives that failure.
       }
+      final generation = _generation;
+      if (generation == null) return;
+      await _stopGeneration(generation);
     } finally {
-      _free(pointer);
+      _generation = null;
+      _runs.clear();
+      await _events.close();
     }
   }
 
-  void _callJson(
-    int Function(Pointer<Char>) operation,
-    Map<String, Object?> json,
-  ) {
-    _callString(operation, jsonEncode(json));
+  Future<void> _stopGeneration(int generation) {
+    return _stopping ??= _stopNativeRuns(generation).whenComplete(() {
+      if (_generation == generation) _generation = null;
+      _stopping = null;
+    });
   }
 
-  void _callString(int Function(Pointer<Char>) operation, String value) {
-    final pointer = value.toNativeUtf8();
+  Future<void> _stopNativeRuns(int generation) async {
     try {
-      _checkStatus(operation(pointer.cast()));
+      await _command('shutdown', generation: generation);
     } finally {
-      malloc.free(pointer);
+      _transport.closeEventLane('ai', generation);
     }
   }
 
-  Object? _callResult(
-    Pointer<Char> Function(Pointer<Char>) operation,
-    Map<String, Object?> json,
-  ) {
-    final input = jsonEncode(json).toNativeUtf8();
-    Pointer<Char> output = nullptr;
+  Future<Object?> _command(
+    String operation, {
+    Object? payload,
+    int? generation,
+  }) async {
     try {
-      output = operation(input.cast());
-      if (output == nullptr) {
-        throw StateError('ForceSniff AI runtime returned no result.');
-      }
-      final decoded = jsonDecode(output.cast<Utf8>().toDartString());
-      final envelope = aiObjectMap(decoded);
-      if (envelope['ok'] != true) {
-        throw AiRunBridgeException(
-          errorCode: envelope['errorCode'] as String? ?? 'unknown',
-          message: envelope['message'] as String? ?? '',
-        );
-      }
-      return envelope['data'];
-    } finally {
-      malloc.free(input);
-      if (output != nullptr) _free(output);
+      return await _transport.commandAsync(
+        'ai',
+        operation,
+        payload: payload,
+        generation: generation,
+      );
+    } on ProxyRuntimeCommandException catch (error) {
+      throw AiRunBridgeException(errorCode: error.code, message: error.message);
     }
   }
 
-  void _requireInitialized() {
-    if (!_initialized) {
-      throw StateError('ForceSniff AI runtime is not initialized.');
-    }
-  }
-
-  void _checkStatus(int status) {
-    if (status != 0) {
-      throw AiRunBridgeException(
-        errorCode: _statusErrorCode(status),
-        message: 'ForceSniff AI runtime call failed: $status',
+  int _requireGeneration() {
+    if (!isInitialized) {
+      throw const AiRunBridgeException(
+        errorCode: AiRunErrorCodes.notInitialized,
+        message: 'ForceSniff AI runtime is not initialized.',
       );
     }
-  }
-
-  String _statusErrorCode(int status) {
-    return switch (status) {
-      2 => AiRunErrorCodes.notInitialized,
-      3 || 4 || 5 => AiRunErrorCodes.invalidRequest,
-      _ => AiRunErrorCodes.internal,
-    };
+    return _generation!;
   }
 }

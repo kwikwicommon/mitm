@@ -39,9 +39,10 @@ func (l *wrapListener) Accept() (net.Conn, error) {
 // wrap tcpConn for remote client
 type wrapClientConn struct {
 	net.Conn
-	r       *bufio.Reader
-	proxy   *Proxy
-	connCtx *ConnContext
+	r         *bufio.Reader
+	proxy     *Proxy
+	connCtx   *ConnContext
+	firstRead bool
 
 	closeMu   sync.Mutex
 	closed    bool
@@ -63,7 +64,36 @@ func (c *wrapClientConn) Peek(n int) ([]byte, error) {
 }
 
 func (c *wrapClientConn) Read(data []byte) (int, error) {
+	if !c.firstRead {
+		c.firstRead = true
+		options := c.proxy.Opts
+		if options.ServeSocks5 != nil || options.ServeLocalTLS != nil {
+			prefix, err := c.r.Peek(1)
+			if err == nil {
+				var serve func(net.Conn)
+				switch prefix[0] {
+				case 5:
+					serve = options.ServeSocks5
+				case 22:
+					serve = options.ServeLocalTLS
+				}
+				if serve != nil {
+					serve(&prefixedClientConn{Conn: c.Conn, reader: c.r})
+					return 0, io.EOF
+				}
+			}
+		}
+	}
 	return c.r.Read(data)
+}
+
+type prefixedClientConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *prefixedClientConn) Read(data []byte) (int, error) {
+	return c.reader.Read(data)
 }
 
 func (c *wrapClientConn) Close() error {
@@ -120,11 +150,13 @@ func (c *wrapServerConn) Close() error {
 	// An upstream Connection: close must not cancel the inbound request while
 	// addons are still holding its buffered response. The response writer owns
 	// the downstream close after delivering that response.
-	if !c.connCtx.closeAfterResponse {
-		if !c.connCtx.ClientConn.Tls {
-			c.connCtx.ClientConn.Conn.(*wrapClientConn).Conn.(*net.TCPConn).CloseRead()
-		} else {
+	if !c.connCtx.closeAfterResponse.Load() {
+		if c.connCtx.ClientConn.Tls {
 			c.connCtx.ClientConn.Conn.Close()
+		} else if client, ok := c.connCtx.ClientConn.Conn.(*wrapClientConn); ok {
+			if half, ok := client.Conn.(interface{ CloseRead() error }); ok {
+				_ = half.CloseRead()
+			}
 		}
 	}
 
@@ -139,8 +171,11 @@ type entry struct {
 func newEntry(proxy *Proxy) *entry {
 	e := &entry{proxy: proxy}
 	e.server = &http.Server{
-		Addr:    proxy.Opts.Addr,
-		Handler: e,
+		Addr:              proxy.Opts.Addr,
+		Handler:           e,
+		ReadHeaderTimeout: proxy.Opts.ReadHeaderTimeout,
+		IdleTimeout:       proxy.Opts.IdleTimeout,
+		MaxHeaderBytes:    proxy.Opts.MaxHeaderBytes,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, connContextKey, c.(*wrapClientConn).connCtx)
 		},
@@ -159,8 +194,12 @@ func (e *entry) start() error {
 	}
 
 	log.Infof("Proxy start listen at %v\n", e.server.Addr)
+	return e.serve(ln)
+}
+
+func (e *entry) serve(listener net.Listener) error {
 	pln := &wrapListener{
-		Listener: ln,
+		Listener: listener,
 		proxy:    e.proxy,
 	}
 	return e.server.Serve(pln)
@@ -190,13 +229,18 @@ func (e *entry) ServeHTTP(res http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	if reject := proxy.Opts.RejectRequest; reject != nil && reject(req) {
+		http.Error(res, "Request blocked by ForceSniff Gateway", http.StatusForbidden)
+		return
+	}
 	// proxy via connect tunnel
 	if req.Method == "CONNECT" {
 		e.handleConnect(res, req)
 		return
 	}
 
-	if !req.URL.IsAbs() || req.URL.Host == "" {
+	if (!req.URL.IsAbs() || req.URL.Host == "") &&
+		(proxy.Opts.AcceptOriginRequest == nil || !proxy.Opts.AcceptOriginRequest(req)) {
 		res = helper.NewResponseCheck(res)
 		for _, addon := range proxy.Addons {
 			addon.AccessProxyServer(req, res)
@@ -338,7 +382,7 @@ func (e *entry) httpsDialFirstAttack(res http.ResponseWriter, req *http.Request,
 
 	// is tls
 	f.ConnContext.ClientConn.Tls = true
-	proxy.attacker.httpsTlsDial(req.Context(), cconn, conn)
+	proxy.attacker.httpsTlsDial(req.Context(), cconn, conn, req.Host)
 }
 
 func (e *entry) httpsDialLazyAttack(res http.ResponseWriter, req *http.Request, f *Flow) {

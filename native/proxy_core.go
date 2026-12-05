@@ -1,23 +1,17 @@
-package main
+package mitm
 
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -25,23 +19,31 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang/groupcache/lru"
-	"github.com/golang/groupcache/singleflight"
 	"github.com/lqqyt2423/go-mitmproxy/cert"
 	"github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
-// CallbackFunc defines the bridge callback signature.
-type CallbackFunc func(int64, string, string)
+// RuntimeEventSink accepts an event synchronously without retaining any caller memory.
+type RuntimeEventSink func(id int64, kind string, payload string) bool
+
+// RuntimeBodyEventSink can take ownership of a copy of a captured body while
+// it observes the event's bounded preview.
+type RuntimeBodyEventSink func(id int64, kind string, payload string, capturedBody []byte) bool
+
+type runtimeEventConsumer struct {
+	sink   RuntimeBodyEventSink
+	active sync.WaitGroup
+}
+
+type runtimeEventConsumerKey struct{}
 
 var (
 	mitmProxy *proxy.Proxy
 	proxyMu   sync.Mutex
 
-	// Dart callback registered by the Flutter layer.
-	dartCallback CallbackFunc
-	callbackMu   sync.RWMutex
-	callbackWG   sync.WaitGroup
+	eventSink         *runtimeEventConsumer
+	eventSinkMu       sync.RWMutex
+	eventSinkUpdateMu sync.Mutex
 
 	requestInterceptionEnabled = true
 	requestInterceptionMu      sync.RWMutex
@@ -61,37 +63,30 @@ var (
 	// Host patterns that skip the upstream proxy and connect directly.
 	upstreamProxyBypassList  []string
 	upstreamProxyBypassMutex sync.RWMutex
-
-	// Custom CA certificate paths provided by the app.
-	customCertPathMu sync.RWMutex
-	customCertPath   string
-	customKeyPath    string
-
-	// Legacy caches kept for non-callback compatibility mode.
-	requestCache  []RequestData
-	responseCache []ResponseData
-	cacheMutex    sync.Mutex
 )
 
 const (
-	legacyCacheLimit     = 10000
 	pendingActionTimeout = 30 * time.Second
 )
 
 // Action describes the action returned from Dart.
 type Action struct {
-	TimeoutMs     int               `json:"timeoutMs,omitempty"`
-	TimeoutAction string            `json:"timeoutAction,omitempty"`
-	Type          string            `json:"type"` // "continue", "drop", "modify", "mock"
-	Headers       map[string]string `json:"headers,omitempty"`
-	RemoveHeaders []string          `json:"removeHeaders,omitempty"`
-	Body          string            `json:"body,omitempty"`
-	BodyBase64    string            `json:"bodyBase64,omitempty"`
-	Method        string            `json:"method,omitempty"`
-	URL           string            `json:"url,omitempty"`
-	StatusCode    int               `json:"statusCode,omitempty"`
-	DelayMs       int               `json:"delayMs,omitempty"`
-	BodyOps       []BodyOp          `json:"bodyOps,omitempty"`
+	PreparedResponse *Action             `json:"preparedResponse,omitempty"`
+	TimeoutMs        int                 `json:"timeoutMs,omitempty"`
+	TimeoutAction    string              `json:"timeoutAction,omitempty"`
+	Type             string              `json:"type"` // "continue", "drop", "modify", "mock"
+	Headers          map[string]string   `json:"headers,omitempty"`
+	HeaderValues     map[string][]string `json:"headerValues,omitempty"`
+	RemoveHeaders    []string            `json:"removeHeaders,omitempty"`
+	Body             string              `json:"body,omitempty"`
+	BodyBase64       string              `json:"bodyBase64,omitempty"`
+	ReplaceBody      bool                `json:"replaceBody,omitempty"`
+	StripBody        bool                `json:"stripBody,omitempty"`
+	Method           string              `json:"method,omitempty"`
+	URL              string              `json:"url,omitempty"`
+	StatusCode       int                 `json:"statusCode,omitempty"`
+	DelayMs          int                 `json:"delayMs,omitempty"`
+	BodyOps          []BodyOp            `json:"bodyOps,omitempty"`
 }
 
 // BodyOp is one ordered body mutation inside a modify action.
@@ -134,49 +129,56 @@ type HeaderEntry struct {
 }
 
 type RequestData struct {
-	ID               int64                         `json:"id"`
-	Method           string                        `json:"method"`
-	URL              string                        `json:"url"`
-	Headers          map[string]string             `json:"headers,omitempty"`
-	HeaderEntries    []HeaderEntry                 `json:"headerEntries,omitempty"`
-	Body             string                        `json:"body,omitempty"`
-	BodyBase64       string                        `json:"bodyBase64,omitempty"`
-	BodySize         int                           `json:"bodySize"`
-	BodyTruncated    bool                          `json:"bodyTruncated"`
-	ContentEncoding  string                        `json:"contentEncoding,omitempty"`
-	Timestamp        time.Time                     `json:"timestamp"`
-	Host             string                        `json:"host"`
-	Path             string                        `json:"path"`
-	Query            string                        `json:"query"`
-	Protocol         string                        `json:"protocol"`
-	ProtocolVersion  string                        `json:"protocolVersion"`
-	IsWebSocket      bool                          `json:"isWebSocket"`
-	IsSSE            bool                          `json:"isSSE"`
-	ClientAddress    string                        `json:"clientAddress,omitempty"`
-	ClientPort       int                           `json:"clientPort,omitempty"`
-	TrafficPolicy    *TrafficPolicyExecutionResult `json:"trafficPolicy,omitempty"`
-	SourceProvenance map[string]any                `json:"sourceProvenance,omitempty"`
+	policyEventMetadata
+	ID                  int64                         `json:"id"`
+	Method              string                        `json:"method"`
+	URL                 string                        `json:"url"`
+	Headers             map[string]string             `json:"headers,omitempty"`
+	HeaderEntries       []HeaderEntry                 `json:"headerEntries,omitempty"`
+	Body                string                        `json:"body,omitempty"`
+	BodyBase64          string                        `json:"bodyBase64,omitempty"`
+	BodySize            int                           `json:"bodySize"`
+	BodyTruncated       bool                          `json:"bodyTruncated"`
+	RequestBodyReadOnly bool                          `json:"requestBodyReadOnly,omitempty"`
+	ContentEncoding     string                        `json:"contentEncoding,omitempty"`
+	Timestamp           time.Time                     `json:"timestamp"`
+	Host                string                        `json:"host"`
+	Path                string                        `json:"path"`
+	Query               string                        `json:"query"`
+	Protocol            string                        `json:"protocol"`
+	ProtocolVersion     string                        `json:"protocolVersion"`
+	IsWebSocket         bool                          `json:"isWebSocket"`
+	IsSSE               bool                          `json:"isSSE"`
+	ClientAddress       string                        `json:"clientAddress,omitempty"`
+	ClientPort          int                           `json:"clientPort,omitempty"`
+	TrafficPolicy       *TrafficPolicyExecutionResult `json:"trafficPolicy,omitempty"`
+	SourceProvenance    map[string]any                `json:"sourceProvenance,omitempty"`
 }
 
 type ResponseData struct {
-	RequestID        int64                         `json:"requestId"`
-	StatusCode       int                           `json:"statusCode"`
-	Headers          map[string]string             `json:"headers,omitempty"`
-	HeaderEntries    []HeaderEntry                 `json:"headerEntries,omitempty"`
-	Body             string                        `json:"body,omitempty"`
-	BodyBase64       string                        `json:"bodyBase64,omitempty"`
-	BodySize         int                           `json:"bodySize"`
-	BodyTruncated    bool                          `json:"bodyTruncated"`
-	ContentEncoding  string                        `json:"contentEncoding,omitempty"`
-	Duration         int64                         `json:"duration"`
-	ProtocolVersion  string                        `json:"protocolVersion"`
-	IsWebSocket      bool                          `json:"isWebSocket"`
-	IsSSE            bool                          `json:"isSSE"`
-	TLSInfo          *TLSInfo                      `json:"tlsInfo,omitempty"`
-	TrafficPolicy    *TrafficPolicyExecutionResult `json:"trafficPolicy,omitempty"`
-	Timing           *RequestTiming                `json:"timing,omitempty"`
-	Timestamp        time.Time                     `json:"timestamp"`
-	SourceProvenance map[string]any                `json:"sourceProvenance,omitempty"`
+	policyEventMetadata
+	ResponseMutable      bool                          `json:"responseMutable"`
+	ResponseBodyWritable bool                          `json:"responseBodyWritable"`
+	RequestID            int64                         `json:"requestId"`
+	RequestMethod        string                        `json:"requestMethod,omitempty"`
+	RequestURL           string                        `json:"requestUrl,omitempty"`
+	StatusCode           int                           `json:"statusCode"`
+	Headers              map[string]string             `json:"headers,omitempty"`
+	HeaderEntries        []HeaderEntry                 `json:"headerEntries,omitempty"`
+	Body                 string                        `json:"body,omitempty"`
+	BodyBase64           string                        `json:"bodyBase64,omitempty"`
+	BodySize             int                           `json:"bodySize"`
+	BodyTruncated        bool                          `json:"bodyTruncated"`
+	ContentEncoding      string                        `json:"contentEncoding,omitempty"`
+	Duration             int64                         `json:"duration"`
+	ProtocolVersion      string                        `json:"protocolVersion"`
+	IsWebSocket          bool                          `json:"isWebSocket"`
+	IsSSE                bool                          `json:"isSSE"`
+	TLSInfo              *TLSInfo                      `json:"tlsInfo,omitempty"`
+	TrafficPolicy        *TrafficPolicyExecutionResult `json:"trafficPolicy,omitempty"`
+	Timing               *RequestTiming                `json:"timing,omitempty"`
+	Timestamp            time.Time                     `json:"timestamp"`
+	SourceProvenance     map[string]any                `json:"sourceProvenance,omitempty"`
 }
 
 type RequestTiming struct {
@@ -194,58 +196,96 @@ type RequestTiming struct {
 	HTTP2Multiplexed    bool   `json:"http2Multiplexed,omitempty"`
 }
 
-func SetDartCallback(callback CallbackFunc) {
-	callbackMu.Lock()
-	dartCallback = callback
-	callbackMu.Unlock()
+// SetRuntimeEventSink replaces the host event consumer. The sink must be bounded and nonblocking.
+func SetRuntimeEventSink(sink RuntimeEventSink) {
+	if sink == nil {
+		SetRuntimeBodyEventSink(nil)
+		return
+	}
+	SetRuntimeBodyEventSink(func(id int64, kind, payload string, _ []byte) bool {
+		return sink(id, kind, payload)
+	})
+}
 
-	if callback == nil {
+func SetRuntimeBodyEventSink(sink RuntimeBodyEventSink) {
+	eventSinkUpdateMu.Lock()
+	defer eventSinkUpdateMu.Unlock()
+
+	eventSinkMu.Lock()
+	previous := eventSink
+	eventSink = nil
+	eventSinkMu.Unlock()
+	if previous != nil {
+		releasePublishedBreakpointsForConsumer(previous, "consumer_closed")
+		releaseAllPendingRequests(Action{Type: "continue"})
+	} else if sink == nil {
+		releasePublishedBreakpoints("consumer_closed")
 		releaseAllPendingRequests(Action{Type: "continue"})
 	}
-}
-
-func ClearDartCallback() {
-	SetDartCallback(nil)
-	callbackWG.Wait()
-}
-
-func currentDartCallback() CallbackFunc {
-	callbackMu.RLock()
-	defer callbackMu.RUnlock()
-	return dartCallback
-}
-
-func hasDartCallback() bool {
-	return currentDartCallback() != nil
-}
-
-func acquireDartCallback() (CallbackFunc, bool) {
-	callbackMu.RLock()
-	defer callbackMu.RUnlock()
-	if dartCallback == nil {
-		return nil, false
+	if previous != nil {
+		previous.active.Wait()
 	}
-	callbackWG.Add(1)
-	return dartCallback, true
+	if sink != nil {
+		eventSinkMu.Lock()
+		eventSink = &runtimeEventConsumer{sink: sink}
+		eventSinkMu.Unlock()
+	}
 }
 
-func dispatchDartCallback(id int64, msgType string, payload string) bool {
-	if !hasDartCallback() {
+// ClearRuntimeEventSink stops callback delivery and releases paused requests.
+func ClearRuntimeEventSink() {
+	SetRuntimeEventSink(nil)
+}
+
+func captureRuntimeEventConsumer() *runtimeEventConsumer {
+	eventSinkMu.RLock()
+	defer eventSinkMu.RUnlock()
+	return eventSink
+}
+
+func withRuntimeEventConsumer(ctx context.Context, consumer *runtimeEventConsumer) context.Context {
+	return context.WithValue(ctx, runtimeEventConsumerKey{}, consumer)
+}
+
+func runtimeEventConsumerFromContext(ctx context.Context) *runtimeEventConsumer {
+	if ctx != nil {
+		if consumer, bound := ctx.Value(runtimeEventConsumerKey{}).(*runtimeEventConsumer); bound {
+			return consumer
+		}
+	}
+	return captureRuntimeEventConsumer()
+}
+
+func (consumer *runtimeEventConsumer) available() bool {
+	eventSinkMu.RLock()
+	defer eventSinkMu.RUnlock()
+	return consumer != nil && consumer == eventSink
+}
+
+func (consumer *runtimeEventConsumer) registerPendingAction(id int64, ch chan Action) bool {
+	eventSinkMu.RLock()
+	defer eventSinkMu.RUnlock()
+	if consumer == nil || consumer != eventSink {
 		return false
 	}
-	// Slow bridge consumers apply backpressure rather than spawning unlimited goroutines.
-	dartCallbackSlots <- struct{}{}
-	callback, ok := acquireDartCallback()
-	if !ok {
-		<-dartCallbackSlots
-		return false
-	}
-	go func() {
-		defer callbackWG.Done()
-		defer func() { <-dartCallbackSlots }()
-		callback(id, msgType, payload)
-	}()
+	pendingRequests.Store(id, ch)
 	return true
+}
+
+func (consumer *runtimeEventConsumer) dispatch(id int64, kind, payload string) bool {
+	return consumer.dispatchBody(id, kind, payload, nil)
+}
+
+func (consumer *runtimeEventConsumer) dispatchBody(id int64, kind, payload string, body []byte) bool {
+	eventSinkMu.RLock()
+	if consumer == nil || consumer != eventSink {
+		eventSinkMu.RUnlock()
+		return false
+	}
+	consumer.active.Add(1)
+	eventSinkMu.RUnlock()
+	defer consumer.active.Done()
+	return consumer.sink(id, kind, payload, body)
 }
 
 func SetRequestInterceptionEnabled(enabled bool) {
@@ -254,6 +294,7 @@ func SetRequestInterceptionEnabled(enabled bool) {
 	requestInterceptionMu.Unlock()
 	log.Printf("[PROXY] Request interception enabled: %t", enabled)
 	if !enabled {
+		releasePublishedBreakpoints("stopped")
 		released := releaseAllPendingRequests(Action{Type: "continue"})
 		if released > 0 {
 			log.Printf("[PROXY] Released %d pending request(s) after disabling interception", released)
@@ -378,8 +419,8 @@ func maxPlatformInt() int64 {
 func captureBodyPreview(rawBody []byte, contentLength int64) (string, int, bool) {
 	bodySize, bodyTruncated := resolveBodySize(rawBody, contentLength)
 	preview := rawBody
-	if len(preview) > maxCapturedBodyPreviewBytes {
-		preview = preview[:maxCapturedBodyPreviewBytes]
+	if len(preview) > capturePreviewLimit() {
+		preview = preview[:capturePreviewLimit()]
 		bodyTruncated = true
 	}
 	if bodySize > len(preview) {
@@ -433,7 +474,7 @@ func resolveActionBody(action Action) []byte {
 }
 
 func hasActionBody(action Action) bool {
-	return action.Body != "" || action.BodyBase64 != ""
+	return action.ReplaceBody || action.Body != "" || action.BodyBase64 != ""
 }
 
 func selectBodyOps(ops []BodyOp, target string) []BodyOp {
@@ -529,6 +570,15 @@ func applyActionHeaders(header http.Header, headers map[string]string) {
 	}
 	for key, value := range headers {
 		header.Set(key, value)
+	}
+}
+
+func applyActionHeaderValues(header http.Header, headers map[string][]string) {
+	if header == nil {
+		return
+	}
+	for name, values := range headers {
+		header[http.CanonicalHeaderKey(name)] = values
 	}
 }
 
@@ -642,6 +692,7 @@ func applyModifyActionToRequest(req requestAdapter, action Action) {
 	if action.Headers != nil {
 		applyActionHeaders(req.header(), action.Headers)
 	}
+	applyActionHeaderValues(req.header(), action.HeaderValues)
 	if hasActionBody(action) {
 		applyActionBodyToRequest(req, resolveActionBody(action))
 	}
@@ -655,6 +706,7 @@ func gatewayDeferredAction(action Action) Action {
 	deferred := action
 	deferred.Body = ""
 	deferred.BodyBase64 = ""
+	deferred.ReplaceBody = false
 	deferred.BodyOps = nil
 	deferred.StatusCode = 0
 	deferred.DelayMs = 0
@@ -668,6 +720,15 @@ func gatewayDeferredAction(action Action) Action {
 				headers[name] = value
 			}
 			deferred.Headers = headers
+		}
+		if len(deferred.HeaderValues) > 0 {
+			headers := make(map[string][]string, len(deferred.HeaderValues))
+			for name, values := range deferred.HeaderValues {
+				if !strings.EqualFold(name, "Content-Length") {
+					headers[name] = values
+				}
+			}
+			deferred.HeaderValues = headers
 		}
 		if len(deferred.RemoveHeaders) > 0 {
 			removeHeaders := make([]string, 0, len(deferred.RemoveHeaders))
@@ -695,8 +756,12 @@ func normalizeMockStatusCode(statusCode int) int {
 }
 
 func buildMockResponse(action Action) *proxy.Response {
-	if action.DelayMs > 0 {
-		time.Sleep(time.Duration(action.DelayMs) * time.Millisecond)
+	return buildMockResponseWithContext(context.Background(), action)
+}
+
+func buildMockResponseWithContext(ctx context.Context, action Action) *proxy.Response {
+	if err := sleepIfPositive(ctx, time.Duration(action.DelayMs)*time.Millisecond); err != nil {
+		return &proxy.Response{StatusCode: http.StatusRequestTimeout, Header: make(http.Header)}
 	}
 	body := resolveActionBody(action)
 	header := http.Header{}
@@ -737,23 +802,31 @@ func resolveClientAddress(conn net.Conn) (string, int) {
 // ForceSniffAddon is the ForceSniff go-mitmproxy addon.
 // It intercepts requests and responses and forwards them to Flutter.
 type ForceSniffAddon struct {
+	standalone   bool
+	eventContext context.Context
 	proxy.BaseAddon
 
 	// Per-flow request metadata stored for the response stage.
-	flowMeta sync.Map // key: uuid.UUID (flow.Id), value: *flowMetadata
+	flowMeta      sync.Map // key: uuid.UUID (flow.Id), value: *flowMetadata
+	clientSources sync.Map // key: *proxy.ClientConn, value: mobile tunnel device id
 }
 
 type flowMetadata struct {
+	consumer                 *runtimeEventConsumer
 	reqID                    int64
 	startTime                time.Time
+	program                  *publishedPolicy
+	policyRequest            policyRequestSnapshot
 	isSSE                    bool
 	isWS                     bool
 	proto                    string // HTTP protocol version observed for the request.
 	responseBodyOps          []BodyOp
+	streamHeadersEmitted     bool
 	streamMessagesEmitted    bool
 	streamResponseSize       int64
 	streamResponseIncomplete bool
 	sourceProvenance         map[string]any
+	upstreamFailure          *upstreamFailureEvidence
 }
 
 // Request is called after the full request has been read.
@@ -763,8 +836,21 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 
 	req := f.Request
 	reqURL := req.URL.String()
+	program := activePolicy.Load()
+	consumer := runtimeEventConsumerFromContext(a.eventContext)
+	ctx := withRuntimeEventConsumer(proxyRequestContext(req), consumer)
+	policyContext := contextWithPolicy(ctx, program)
+	gatewayRule := gatewayRuleWithPolicy(policyContext, req.URL.Host)
+	gatewayAction := gatewayRule.Action
+	if gatewayAction == "silent" {
+		return
+	}
+	if gatewayAction == "block" {
+		f.Response = &proxy.Response{StatusCode: http.StatusForbidden, Body: []byte("Request blocked by ForceSniff Gateway")}
+		return
+	}
 
-	if f.ConnContext != nil && f.ConnContext.ClientConn != nil && f.ConnContext.ClientConn.Conn != nil {
+	if !a.standalone && f.ConnContext != nil && f.ConnContext.ClientConn != nil && f.ConnContext.ClientConn.Conn != nil {
 		remoteAddr := f.ConnContext.ClientConn.Conn.RemoteAddr().String()
 		if !clientAllowed(remoteAddr) {
 			log.Printf("[PROXY] rejected client %s because LAN access is not authorized", remoteAddr)
@@ -792,11 +878,32 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 	}
 
 	sourceProvenance := flowRequestSourceProvenance(req, flowClientConn(f))
+	if a.standalone {
+		if sourceProvenance == nil {
+			sourceProvenance = make(map[string]any)
+		}
+		sourceProvenance["captureSource"] = "mobileStandalone"
+	}
+	if device, ok := a.clientSources.Load(flowClientConn(f)); ok {
+		if sourceProvenance == nil {
+			sourceProvenance = make(map[string]any)
+		}
+		sourceProvenance["captureSource"] = "mobileIpTunnel"
+		sourceProvenance["deviceId"] = device
+	}
+	if gatewayAction == "pause" {
+		if sourceProvenance == nil {
+			sourceProvenance = make(map[string]any)
+		}
+		sourceProvenance["gatewayPause"] = true
+	}
 
 	// Persist request metadata for the response callback.
 	meta := &flowMetadata{
+		consumer:         consumer,
 		reqID:            reqID,
 		startTime:        startTime,
+		program:          program,
 		isSSE:            isSSE,
 		isWS:             isWS,
 		proto:            protoVersion,
@@ -816,77 +923,78 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 	}
 
 	requestData := RequestData{
-		ID:               reqID,
-		Method:           req.Method,
-		URL:              reqURL,
-		HeaderEntries:    headerEntries,
-		BodyBase64:       bodyBase64,
-		BodySize:         bodySize,
-		BodyTruncated:    bodyTruncated,
-		ContentEncoding:  contentEncoding,
-		Timestamp:        startTime,
-		Host:             req.URL.Host,
-		Path:             req.URL.Path,
-		Query:            req.URL.RawQuery,
-		Protocol:         req.URL.Scheme,
-		ProtocolVersion:  protoVersion,
-		IsWebSocket:      isWS,
-		IsSSE:            isSSE,
-		ClientAddress:    clientAddress,
-		ClientPort:       clientPort,
-		SourceProvenance: sourceProvenance,
+		ID:                  reqID,
+		Method:              req.Method,
+		URL:                 reqURL,
+		HeaderEntries:       headerEntries,
+		BodyBase64:          bodyBase64,
+		BodySize:            bodySize,
+		BodyTruncated:       bodyTruncated,
+		RequestBodyReadOnly: f.Stream && isGRPCHeader(req.Header),
+		ContentEncoding:     contentEncoding,
+		Timestamp:           startTime,
+		Host:                req.URL.Host,
+		Path:                req.URL.Path,
+		Query:               req.URL.RawQuery,
+		Protocol:            req.URL.Scheme,
+		ProtocolVersion:     protoVersion,
+		IsWebSocket:         isWS,
+		IsSSE:               isSSE,
+		ClientAddress:       clientAddress,
+		ClientPort:          clientPort,
+		SourceProvenance:    sourceProvenance,
 	}
 	req.Header.Set(forcesniffRequestIDHeader, fmt.Sprintf("%d", reqID))
-	emitGRPCRequestStreamEvents(reqID, req.Header, req.URL.Path, req.Body)
+	emitGRPCRequestStreamEvents(consumer, reqID, req.Header, req.URL.Path, req.Body)
 
-	if currentDartCallback() != nil {
+	var action Action
+	if program != nil {
+		if program.requestRules || program.responseRules {
+			meta.policyRequest = requestPolicyView(requestData, req.Body)
+		}
+		policyByRequest.Store(reqID, program)
+		context.AfterFunc(policyContext, func() { policyByRequest.Delete(reqID) })
+		action = evaluatePublishedRequest(policyContext, program, requestData, meta.policyRequest, gatewayRule, req.Body)
+	} else if consumer.available() {
 		jsonBytes, _ := json.Marshal(requestData)
-		if !isRequestInterceptionEnabled() {
-			if !dispatchDartCallback(reqID, "request_observe", string(jsonBytes)) {
-				cacheRequestData(requestData)
-			}
+		if !isRequestInterceptionEnabled() && gatewayAction != "pause" {
+			consumer.dispatch(reqID, "request_observe", string(jsonBytes))
 			return
 		}
-
 		ch := make(chan Action, 1)
-		pendingRequests.Store(reqID, ch)
-
-		// Notify Dart asynchronously.
-		if !dispatchDartCallback(reqID, "request", string(jsonBytes)) {
+		if !consumer.registerPendingAction(reqID, ch) {
+			return
+		}
+		if !consumer.dispatch(reqID, "request", string(jsonBytes)) {
 			pendingRequests.Delete(reqID)
-			cacheRequestData(requestData)
 			return
 		}
+		action = waitForPendingActionWithContext(ctx, reqID, ch, "request", pendingActionTimeout)
+	}
 
-		action := waitForPendingActionWithContext(proxyRequestContext(req), reqID, ch, "request", pendingActionTimeout)
-		log.Printf("[PROXY] received Dart action: %s", action.Type)
-		switch action.Type {
-		case "drop":
-			// Return a synthetic rejection response immediately.
-			f.Response = &proxy.Response{
-				StatusCode: http.StatusForbidden,
-				Header:     http.Header{"Content-Type": []string{"text/plain"}},
-				Body:       []byte("Request dropped by ForceSniff"),
-			}
-			return
-		case "mock":
-			f.Response = buildMockResponse(action)
-			return
-		case "modify":
-			if f.Stream && isGRPCHeader(req.Header) && (hasActionBody(action) || len(action.BodyOps) > 0) {
-				f.Response = &proxy.Response{StatusCode: http.StatusNotImplemented, Header: http.Header{"Content-Type": {"text/plain"}}, Body: []byte("Body editing is unavailable for a streaming gRPC request; header controls remain available.")}
-				return
-			}
-			applyModifyActionToRequest(mitmRequestAdapter{req: f.Request}, action)
-			meta.responseBodyOps = selectBodyOps(action.BodyOps, "response")
-			a.flowMeta.Store(f.Id, meta)
-			if actionPayload, err := json.Marshal(gatewayDeferredAction(action)); err == nil {
-				f.Request.Header.Set(forcesniffRequestActionHeader, string(actionPayload))
-			}
+	switch action.Type {
+	case "drop":
+		// Return a synthetic rejection response immediately.
+		f.Response = &proxy.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       []byte("Request dropped by ForceSniff"),
 		}
-	} else {
-		// Compatibility mode without callbacks stores the event in memory.
-		cacheRequestData(requestData)
+		return
+	case "mock":
+		f.Response = buildMockResponseWithContext(policyContext, action)
+		return
+	case "modify":
+		if requestData.RequestBodyReadOnly && (hasActionBody(action) || len(action.BodyOps) > 0) {
+			f.Response = &proxy.Response{StatusCode: http.StatusNotImplemented, Header: http.Header{"Content-Type": {"text/plain"}}, Body: []byte("Body editing is unavailable for a streaming gRPC request; header controls remain available.")}
+			return
+		}
+		applyModifyActionToRequest(mitmRequestAdapter{req: f.Request}, action)
+		meta.responseBodyOps = selectBodyOps(action.BodyOps, "response")
+		a.flowMeta.Store(f.Id, meta)
+		if actionPayload, err := json.Marshal(gatewayDeferredAction(action)); err == nil {
+			f.Request.Header.Set(forcesniffRequestActionHeader, string(actionPayload))
+		}
 	}
 }
 
@@ -897,10 +1005,10 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	// Load the request metadata captured earlier for this flow.
 	metaVal, ok := a.flowMeta.LoadAndDelete(f.Id)
 	if !ok {
-		log.Printf("[PROXY] missing flow metadata: %s", f.Id)
 		return
 	}
 	meta := metaVal.(*flowMetadata)
+	defer policyByRequest.Delete(meta.reqID)
 
 	resp := f.Response
 	if resp == nil {
@@ -913,15 +1021,15 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 		resp.Body = applyResponseBodyOps(resp.Body, resp.Header, meta.responseBodyOps)
 	}
 
+	if failure := takeUpstreamFailure(resp, meta.reqID); failure != nil {
+		meta.upstreamFailure = failure
+	}
 	upstreamProtoVersion, upstreamTLSInfo, trafficPolicy, timing := popResponseMetadata(resp)
 
 	log.Printf("[PROXY] received response: %d %s", resp.StatusCode, f.Request.URL.String())
 
 	// Retain actual end-of-stream metadata without promoting wire trailers to headers.
-	capturedHeader := resp.Header.Clone()
-	for name, values := range resp.Trailer {
-		capturedHeader[name] = append([]string(nil), values...)
-	}
+	capturedHeader := captureResponseHeaders(resp)
 
 	// Capture response headers preserving duplicates.
 	responseHeaderEntries := headersToEntries(capturedHeader)
@@ -1005,43 +1113,102 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 		TrafficPolicy:    trafficPolicy,
 		Timing:           timing,
 		Timestamp:        completedAt,
-		SourceProvenance: responseProvenance,
+		SourceProvenance: attachUpstreamFailure(responseProvenance, meta.upstreamFailure),
 	}
 	if !meta.streamMessagesEmitted {
-		emitGRPCResponseStreamEvents(meta.reqID, resp.StatusCode, capturedHeader, resp.Body)
+		emitGRPCResponseStreamEvents(meta.consumer, meta.reqID, resp.StatusCode, capturedHeader, resp.Body)
 	} else if len(resp.Trailer) > 0 {
-		emitGRPCMetadata(meta.reqID, "trailer", capturedHeader, resp.StatusCode, "", "", true)
+		emitGRPCMetadata(meta.consumer, meta.reqID, "trailer", capturedHeader, resp.StatusCode, "", "", true)
 	}
 
-	if currentDartCallback() != nil {
+	if meta.program != nil {
+		a.completePublishedResponse(f, meta, responseData)
+		return
+	}
+
+	if meta.consumer.available() {
 		jsonBytes, _ := json.Marshal(responseData)
 		if !isRequestInterceptionEnabled() || meta.streamMessagesEmitted {
 			messageType := "response"
 			if meta.streamMessagesEmitted {
 				messageType = "response_observe"
 			}
-			if !dispatchDartCallback(meta.reqID, messageType, string(jsonBytes)) {
-				cacheResponseData(responseData)
-			}
+			meta.consumer.dispatch(meta.reqID, messageType, string(jsonBytes))
 			return
 		}
 
 		// Response runs before the buffered body is written to the client, so
 		// waiting here is what makes a conditional response breakpoint pause.
-		ch := make(chan Action, 1)
-		pendingRequests.Store(meta.reqID, ch)
-		if !dispatchDartCallback(meta.reqID, "response", string(jsonBytes)) {
-			pendingRequests.Delete(meta.reqID)
-			cacheResponseData(responseData)
+		if f.Stream || isWSResp || resp.StatusCode < 200 {
+			meta.consumer.dispatch(meta.reqID, "response_observe", string(jsonBytes))
 			return
 		}
-		applyResponseAction(f, waitForPendingActionWithContext(proxyRequestContext(f.Request), meta.reqID, ch, "response", pendingActionTimeout))
+		bodyWritable := !responseBodyTruncated && f.Request.Method != http.MethodHead && resp.StatusCode != http.StatusPartialContent
+		responseData.ResponseMutable = true
+		responseData.ResponseBodyWritable = bodyWritable
+		jsonBytes, _ = json.Marshal(responseData)
+		ch := make(chan Action, 1)
+		if !meta.consumer.registerPendingAction(meta.reqID, ch) {
+			return
+		}
+		if !meta.consumer.dispatch(meta.reqID, "response", string(jsonBytes)) {
+			pendingRequests.Delete(meta.reqID)
+			return
+		}
+		ctx := withRuntimeEventConsumer(proxyRequestContext(f.Request), meta.consumer)
+		action := waitForPendingActionWithPreparation(ctx, meta.reqID, ch, "response", pendingActionTimeout, func(prepared Action) {
+			applyResponseAction(f, prepared, bodyWritable)
+		})
+		applyResponseAction(f, action, bodyWritable)
+		resp = f.Response
+		filterHTTP3Advertisement(f.Request.URL.Host, resp.Header)
+		responseData.ResponseMutable = false
+		responseData.ResponseBodyWritable = false
+		responseData.StatusCode = resp.StatusCode
+		responseData.HeaderEntries = headersToEntries(captureResponseHeaders(resp))
+		responseData.BodyBase64, responseData.BodySize, responseData.BodyTruncated = captureBodyPreview(resp.Body, resolveResponseContentLength(resp))
+		responseData.ContentEncoding = resp.Header.Get("Content-Encoding")
+		if meta.sourceProvenance != nil {
+			responseData.SourceProvenance = responseSourceProvenance(meta.sourceProvenance, resp.StatusCode)
+		}
+		responseData.SourceProvenance = attachUpstreamFailure(responseData.SourceProvenance, meta.upstreamFailure)
+		if ctx.Err() != nil {
+			if responseData.SourceProvenance == nil {
+				responseData.SourceProvenance = map[string]any{}
+			}
+			responseData.SourceProvenance["responseOutcome"] = "cancelled"
+		} else if action.Type == "drop" {
+			if responseData.SourceProvenance == nil {
+				responseData.SourceProvenance = map[string]any{}
+			}
+			responseData.SourceProvenance["responseOutcome"] = "aborted"
+		}
+		jsonBytes, _ = json.Marshal(responseData)
+		meta.consumer.dispatch(meta.reqID, "response_final", string(jsonBytes))
 		return
 	}
-	cacheResponseData(responseData)
 }
 
-func applyResponseAction(f *proxy.Flow, action Action) {
+func captureResponseHeaders(resp *proxy.Response) http.Header {
+	headers := make(http.Header, len(resp.Header)+len(resp.Trailer))
+	for name, values := range resp.Header {
+		headers[name] = values
+	}
+	for name, values := range resp.Trailer {
+		headers[name] = values
+	}
+	return headers
+}
+
+func responseHeaderWritable(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "content-encoding", "content-length", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade":
+		return false
+	}
+	return true
+}
+
+func applyResponseAction(f *proxy.Flow, action Action, bodyWritable bool) {
 	if f == nil || f.Response == nil || action.Type == "" || action.Type == "continue" {
 		return
 	}
@@ -1053,20 +1220,47 @@ func applyResponseAction(f *proxy.Flow, action Action) {
 			Body:       []byte("Response dropped by ForceSniff"),
 		}
 	case "modify", "mock":
-		if action.StatusCode >= 100 && action.StatusCode <= 599 {
+		if action.StatusCode >= 200 && action.StatusCode <= 599 {
 			f.Response.StatusCode = action.StatusCode
 		}
 		if f.Response.Header == nil {
 			f.Response.Header = make(http.Header)
 		}
-		removeActionHeaders(f.Response.Header, action.RemoveHeaders)
-		if action.Headers != nil {
-			applyActionHeaders(f.Response.Header, action.Headers)
+		for _, name := range action.RemoveHeaders {
+			if responseHeaderWritable(name) {
+				removeActionHeaders(f.Response.Header, []string{name})
+			}
 		}
-		if hasActionBody(action) {
+		for name, value := range action.Headers {
+			if responseHeaderWritable(name) {
+				applyActionHeaders(f.Response.Header, map[string]string{name: value})
+			}
+		}
+		for name, values := range action.HeaderValues {
+			if responseHeaderWritable(name) {
+				f.Response.Header[http.CanonicalHeaderKey(name)] = values
+			}
+		}
+		if action.StripBody || bodyWritable && hasActionBody(action) {
 			body := resolveActionBody(action)
-			f.Response.Body = body
-			f.Response.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			if action.StripBody {
+				body = []byte{}
+			}
+			if len(body) <= 5*1024*1024 {
+				f.Response.Body = body
+				f.Response.Trailer = nil
+				for _, name := range []string{"Content-Encoding", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "ETag", "Content-Range", "Accept-Ranges", "Trailer", "Transfer-Encoding"} {
+					f.Response.Header.Del(name)
+				}
+				f.Response.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			}
+		}
+		switch f.Response.StatusCode {
+		case http.StatusNoContent, http.StatusResetContent, http.StatusNotModified:
+			f.Response.Body = []byte{}
+			f.Response.Trailer = nil
+			f.Response.Header.Del("Content-Length")
+			f.Response.Header.Del("Trailer")
 		}
 	}
 }
@@ -1098,6 +1292,15 @@ func SetSSLBypass(domainsJSON string) error {
 	if err := json.Unmarshal([]byte(domainsJSON), &domains); err != nil {
 		return err
 	}
+	normalizedDomains := normalizeSSLBypassDomains(domains)
+	sslBypassMutex.Lock()
+	sslBypassList = normalizedDomains
+	sslBypassMutex.Unlock()
+	log.Printf("[PROXY] SSL bypass list updated: %v", normalizedDomains)
+	return nil
+}
+
+func normalizeSSLBypassDomains(domains []string) []string {
 	normalizedDomains := make([]string, 0, len(domains))
 	seen := make(map[string]struct{}, len(domains))
 	for _, domain := range domains {
@@ -1115,24 +1318,26 @@ func SetSSLBypass(domainsJSON string) error {
 		seen[normalizedDomain] = struct{}{}
 		normalizedDomains = append(normalizedDomains, normalizedDomain)
 	}
-	sslBypassMutex.Lock()
-	sslBypassList = normalizedDomains
-	sslBypassMutex.Unlock()
-	log.Printf("[PROXY] SSL bypass list updated: %v", normalizedDomains)
-	return nil
+	return normalizedDomains
 }
 
 // shouldBypassSSL reports whether the host should bypass HTTPS interception.
 func shouldBypassSSL(host string) bool {
+	if network := activeNetworkPolicy(nil); network != nil {
+		return sslBypassMatches(host, network.sslBypass)
+	}
 	sslBypassMutex.RLock()
 	defer sslBypassMutex.RUnlock()
+	return sslBypassMatches(host, sslBypassList)
+}
 
+func sslBypassMatches(host string, domains []string) bool {
 	h := normalizeBypassHost(host)
 	if h == "" {
 		return false
 	}
 
-	for _, domain := range sslBypassList {
+	for _, domain := range domains {
 		normalizedDomain := normalizeBypassHost(domain)
 		if normalizedDomain == "" {
 			continue
@@ -1255,6 +1460,10 @@ func currentUpstreamBypassPatterns() []string {
 }
 
 func hostBypassesUpstreamProxy(host string) bool {
+	return hostBypassesUpstreamWithPatterns(host, currentUpstreamBypassPatterns())
+}
+
+func hostBypassesUpstreamWithPatterns(host string, patterns []string) bool {
 	normalized := normalizeUpstreamHost(host)
 	if normalized == "" {
 		return false
@@ -1262,7 +1471,7 @@ func hostBypassesUpstreamProxy(host string) bool {
 	if isBuiltinUpstreamBypass(normalized) {
 		return true
 	}
-	for _, pattern := range currentUpstreamBypassPatterns() {
+	for _, pattern := range patterns {
 		if upstreamHostMatchesPattern(normalized, pattern) {
 			return true
 		}
@@ -1291,206 +1500,6 @@ func upstreamHostMatchesPattern(host, pattern string) bool {
 		return host == suffix || strings.HasSuffix(host, "."+suffix)
 	}
 	return host == pattern
-}
-
-// SetCACertificatePath validates and stores the CA paths for proxy startup.
-func SetCACertificatePath(certFile, keyFile string) error {
-	certFile = strings.TrimSpace(certFile)
-	keyFile = strings.TrimSpace(keyFile)
-	if certFile == "" || keyFile == "" {
-		return fmt.Errorf("certificate and key paths are required")
-	}
-	if _, err := NewForceSniffCA(certFile, keyFile); err != nil {
-		return err
-	}
-	customCertPathMu.Lock()
-	customCertPath = certFile
-	customKeyPath = keyFile
-	customCertPathMu.Unlock()
-	log.Printf("[PROXY] CA certificate paths stored: cert=%s, key=%s", certFile, keyFile)
-	return nil
-}
-
-func currentCACertificatePath() (string, string) {
-	customCertPathMu.RLock()
-	defer customCertPathMu.RUnlock()
-	return customCertPath, customKeyPath
-}
-
-// ============= Custom CA Implementation (File-Backed) =============
-
-// ForceSniffCA implements cert.CA using certificate files provided by ForceSniff.
-type ForceSniffCA struct {
-	privateKey *rsa.PrivateKey
-	rootCert   *x509.Certificate
-	cache      *lru.Cache
-	group      *singleflight.Group
-	cacheMu    sync.Mutex
-}
-
-// NewForceSniffCA creates a CA from PEM-encoded certificate and key files.
-func NewForceSniffCA(certPath, keyPath string) (cert.CA, error) {
-	certData, err := os.ReadFile(certPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read certificate file: %w", err)
-	}
-	keyData, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read private key file: %w", err)
-	}
-
-	// Parse the private key.
-	keyBlock, _ := pem.Decode(keyData)
-	if keyBlock == nil {
-		return nil, fmt.Errorf("private key file does not contain PEM data")
-	}
-
-	var privateKey *rsa.PrivateKey
-	// Try PKCS8 first.
-	key, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
-	if err != nil {
-		// Fall back to PKCS1.
-		privateKey, err = x509.ParsePKCS1PrivateKey(keyBlock.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse private key: %w", err)
-		}
-	} else {
-		var ok bool
-		privateKey, ok = key.(*rsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("unsupported private key type (expected RSA)")
-		}
-	}
-
-	// Parse the root certificate.
-	certBlock, _ := pem.Decode(certData)
-	if certBlock == nil {
-		return nil, fmt.Errorf("certificate file does not contain PEM data")
-	}
-	rootCert, err := x509.ParseCertificate(certBlock.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse certificate: %w", err)
-	}
-	if !rootCert.IsCA {
-		return nil, fmt.Errorf("certificate is not a CA certificate")
-	}
-	if rootCert.PublicKeyAlgorithm != x509.RSA {
-		return nil, fmt.Errorf("unsupported certificate public key type (expected RSA)")
-	}
-	if publicKey, ok := rootCert.PublicKey.(*rsa.PublicKey); !ok || publicKey.N.Cmp(privateKey.N) != 0 || publicKey.E != privateKey.E {
-		return nil, fmt.Errorf("certificate and private key do not match")
-	}
-
-	return &ForceSniffCA{
-		privateKey: privateKey,
-		rootCert:   rootCert,
-		cache:      lru.New(100),
-		group:      new(singleflight.Group),
-	}, nil
-}
-
-func (ca *ForceSniffCA) GetRootCA() *x509.Certificate {
-	return ca.rootCert
-}
-
-func (ca *ForceSniffCA) GetCert(commonName string) (*tls.Certificate, error) {
-	profile := buildLeafCertificateProfile(commonName)
-
-	ca.cacheMu.Lock()
-	if val, ok := ca.cache.Get(profile.CacheKey); ok {
-		ca.cacheMu.Unlock()
-		return val.(*tls.Certificate), nil
-	}
-	ca.cacheMu.Unlock()
-
-	val, err := ca.group.Do(profile.CacheKey, func() (interface{}, error) {
-		cert, err := ca.dummyCert(profile)
-		if err == nil {
-			ca.cacheMu.Lock()
-			ca.cache.Add(profile.CacheKey, cert)
-			ca.cacheMu.Unlock()
-		}
-		return cert, err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return val.(*tls.Certificate), nil
-}
-
-type leafCertificateProfile struct {
-	CommonName  string
-	CacheKey    string
-	DNSNames    []string
-	IPAddresses []net.IP
-}
-
-func buildLeafCertificateProfile(commonName string) leafCertificateProfile {
-	trimmedCommonName := strings.TrimSpace(commonName)
-	ipCandidate := strings.TrimPrefix(trimmedCommonName, "[")
-	ipCandidate = strings.TrimSuffix(ipCandidate, "]")
-	if ip := net.ParseIP(ipCandidate); ip != nil {
-		ipText := ip.String()
-		return leafCertificateProfile{
-			CommonName:  ipText,
-			CacheKey:    "ip:" + ipText + "|san:ip:" + ipText,
-			IPAddresses: []net.IP{ip},
-		}
-	}
-
-	normalizedDNSName := strings.TrimSuffix(strings.ToLower(trimmedCommonName), ".")
-	if normalizedDNSName == "" {
-		normalizedDNSName = trimmedCommonName
-	}
-
-	return leafCertificateProfile{
-		CommonName: normalizedDNSName,
-		CacheKey:   "dns:" + normalizedDNSName + "|san:dns:" + normalizedDNSName,
-		DNSNames:   []string{normalizedDNSName},
-	}
-}
-
-func (ca *ForceSniffCA) dummyCert(profile leafCertificateProfile) (*tls.Certificate, error) {
-	serialNumber, err := randomCertificateSerialNumber()
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now()
-	template := &x509.Certificate{
-		SerialNumber:       serialNumber,
-		Subject:            x509.Certificate{}.Subject, // Start from an empty subject before assigning fields.
-		NotBefore:          now.Add(-time.Hour * 48),
-		NotAfter:           now.Add(time.Hour * 24 * 365),
-		SignatureAlgorithm: x509.SHA256WithRSA,
-		KeyUsage:           x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:        []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-	}
-	template.Subject.CommonName = profile.CommonName
-	template.Subject.Organization = []string{"ForceSniff Proxy"}
-	template.DNSNames = profile.DNSNames
-	template.IPAddresses = profile.IPAddresses
-
-	certBytes, err := x509.CreateCertificate(rand.Reader, template, ca.rootCert, &ca.privateKey.PublicKey, ca.privateKey)
-	if err != nil {
-		return nil, err
-	}
-
-	return &tls.Certificate{
-		Certificate: [][]byte{certBytes},
-		PrivateKey:  ca.privateKey,
-	}, nil
-}
-
-func randomCertificateSerialNumber() (*big.Int, error) {
-	limit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, limit)
-	if err != nil {
-		return nil, err
-	}
-	if serialNumber.Sign() <= 0 {
-		return big.NewInt(1), nil
-	}
-	return serialNumber, nil
 }
 
 // ResumeRequest resumes a previously suspended request.
@@ -1525,7 +1534,10 @@ func completePendingRequest(id int64, action Action) bool {
 		// A final action replaces a queued hold update. Otherwise an immediate
 		// user action or proxy shutdown could disappear behind the handshake.
 		select {
-		case <-requestCh:
+		case queued := <-requestCh:
+			if queued.Type == "hold" {
+				action.PreparedResponse = queued.PreparedResponse
+			}
 		default:
 		}
 	}
@@ -1549,18 +1561,31 @@ func waitForPendingAction(id int64, ch <-chan Action, description string) Action
 }
 
 func waitForPendingActionWithContext(ctx context.Context, id int64, ch <-chan Action, description string, timeout time.Duration) (result Action) {
+	return waitForPendingActionWithPreparation(ctx, id, ch, description, timeout, nil)
+}
+
+func waitForPendingActionWithPreparation(ctx context.Context, id int64, ch <-chan Action, description string, timeout time.Duration, prepare func(Action)) (result Action) {
+	consumer := runtimeEventConsumerFromContext(ctx)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	defer pendingRequests.Delete(id)
 	reason := "action"
 	defer func() {
 		payload, _ := json.Marshal(map[string]string{"phase": description, "action": result.Type, "reason": reason})
-		dispatchDartCallback(id, "pending_complete", string(payload))
+		consumer.dispatch(id, "pending_complete", string(payload))
 	}()
 	fallback := Action{Type: "continue"}
 	for {
 		select {
 		case action := <-ch:
+			if ctx.Err() != nil {
+				reason = "cancelled"
+				return Action{Type: "drop"}
+			}
+			if prepare != nil && action.PreparedResponse != nil && action.PreparedResponse.Type == "modify" {
+				prepare(*action.PreparedResponse)
+				prepare = nil
+			}
 			if action.Type != "hold" {
 				return action
 			}
@@ -1686,23 +1711,30 @@ func closeUnauthorizedProxyClients() {
 }
 
 func (a *ForceSniffAddon) ClientConnected(client *proxy.ClientConn) {
-	if client != nil && client.Conn != nil {
-		installInboundClientHelloTap(client.Conn)
+	if client == nil || client.Conn == nil {
+		return
 	}
+	installInboundClientHelloTap(client.Conn)
+	if a.standalone {
+		return
+	}
+	primeProcessCache(client.Conn.RemoteAddr())
 	proxyClientMu.Lock()
 	proxyClientConnections[client.Conn] = struct{}{}
 	proxyClientMu.Unlock()
-	if client != nil && client.Conn != nil {
-		primeProcessCache(client.Conn.RemoteAddr())
-	}
 	if !clientAllowed(client.Conn.RemoteAddr().String()) {
 		_ = client.Conn.Close()
 	}
 }
 
 func (a *ForceSniffAddon) ClientDisconnected(client *proxy.ClientConn) {
-	if client != nil {
-		forgetInboundClientHello(client.Conn)
+	if client == nil || client.Conn == nil {
+		return
+	}
+	a.clientSources.Delete(client)
+	forgetInboundClientHello(client.Conn)
+	if a.standalone {
+		return
 	}
 	proxyClientMu.Lock()
 	delete(proxyClientConnections, client.Conn)
@@ -1764,7 +1796,7 @@ func StartProxyServer(port int) error {
 
 	log.Printf("[PROXY] starting go-mitmproxy proxy server on port %d", port)
 
-	if mitmProxy != nil {
+	if mitmProxy != nil || inProcessCapture.Load() {
 		return fmt.Errorf("proxy server is already running")
 	}
 
@@ -1772,32 +1804,28 @@ func StartProxyServer(port int) error {
 		return err
 	}
 
-	// Initialize compatibility caches.
-	cacheMutex.Lock()
-	requestCache = make([]RequestData, 0, legacyCacheLimit)
-	responseCache = make([]ResponseData, 0, legacyCacheLimit)
-	cacheMutex.Unlock()
-
+	consumer := captureRuntimeEventConsumer()
 	gatewayAddress, err := runtimeProxyGateway.start()
 	if err != nil {
 		return err
 	}
 
 	opts := &proxy.Options{
-		Addr:              listenAddress(port),
-		StreamLargeBodies: streamLargeBodiesThresholdBytes,
-		SslInsecure:       true,
-		Upstream:          gatewayAddress,
-	}
-
-	// Configure the custom CA, when provided.
-	certPath, keyPath := currentCACertificatePath()
-	if certPath != "" {
-		cPath := certPath
-		kPath := keyPath
-		opts.NewCaFunc = func() (cert.CA, error) {
-			return NewForceSniffCA(cPath, kPath)
-		}
+		Addr:                listenAddress(port),
+		StreamLargeBodies:   streamLargeBodiesThresholdBytes,
+		SslInsecure:         true,
+		Upstream:            gatewayAddress,
+		AcceptOriginRequest: acceptLocalReverseProxyRequest,
+		RejectRequest: func(req *http.Request) bool {
+			return gatewayRuleWithPolicy(req.Context(), upstreamRequestHost(req)).Action == "block"
+		},
+		OnClientTLSFailure: func(authority string, conn net.Conn, err error) {
+			captureClientTLSFailureForConsumer(consumer, authority, conn, err)
+		},
+		NewCaFunc: func() (cert.CA, error) { return captureCA{}, nil },
+		ServeSocks5: func(client net.Conn) {
+			serveLocalSocks5(client, port)
+		},
 	}
 
 	// The explicit upstream proxy, if configured, is applied by the runtime gateway.
@@ -1812,19 +1840,24 @@ func StartProxyServer(port int) error {
 		runtimeProxyGateway.stop()
 		return fmt.Errorf("failed to create proxy instance: %w", err)
 	}
+	opts.ServeLocalTLS = func(client net.Conn) {
+		serveLocalReverseTLS(client, port, p.GetCertificateByCN)
+	}
 
 	// Configure SSL bypass rules.
 	// Authenticate at the entry point, before CONNECT can bypass Request hooks.
 	p.SetAuthProxy(authorizeProxyClient)
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		if shouldBypassSSL(req.Host) {
+		if !CaptureCertificateAvailable() || gatewayBypassesSSL(req.Host) {
 			return false
 		}
 		return processAllowsMitm(req)
 	})
 
 	// Register the ForceSniff addon.
-	p.AddAddon(&ForceSniffAddon{})
+	p.AddAddon(&ForceSniffAddon{
+		eventContext: withRuntimeEventConsumer(context.Background(), consumer),
+	})
 
 	mitmProxy = p
 
@@ -1846,7 +1879,7 @@ func StartProxyServer(port int) error {
 	}
 
 	log.Printf("[PROXY] go-mitmproxy proxy server started on port %d (HTTP/2 supported)", port)
-	noteProxyListening(port)
+	noteProxyListening(port, consumer)
 	return nil
 }
 
@@ -1924,71 +1957,4 @@ func StopProxyServer() {
 	portForwardManager.stopAll()
 	runtimeProxyGateway.stop()
 	noteProxyStopped()
-}
-
-// ============= Legacy Cache Accessors (Compatibility) =============
-
-func cacheRequestData(request RequestData) {
-	cacheMutex.Lock()
-	defer cacheMutex.Unlock()
-	if len(requestCache) >= legacyCacheLimit {
-		requestCache = requestCache[1:]
-	}
-	requestCache = append(requestCache, request)
-}
-
-func cacheResponseData(response ResponseData) {
-	cacheMutex.Lock()
-	defer cacheMutex.Unlock()
-	if len(responseCache) >= legacyCacheLimit {
-		responseCache = responseCache[1:]
-	}
-	responseCache = append(responseCache, response)
-}
-
-func GetNextRequestData() []byte {
-	cacheMutex.Lock()
-	defer cacheMutex.Unlock()
-
-	if len(requestCache) == 0 {
-		return nil
-	}
-
-	request := requestCache[0]
-	requestCache = requestCache[1:]
-
-	data, err := json.Marshal(request)
-	if err != nil {
-		log.Printf("[PROXY] failed to serialize request data: %v", err)
-		return nil
-	}
-
-	return data
-}
-
-func GetNextResponseData() []byte {
-	cacheMutex.Lock()
-	defer cacheMutex.Unlock()
-
-	if len(responseCache) == 0 {
-		return nil
-	}
-
-	response := responseCache[0]
-	responseCache = responseCache[1:]
-
-	data, err := json.Marshal(response)
-	if err != nil {
-		log.Printf("[PROXY] failed to serialize response data: %v", err)
-		return nil
-	}
-
-	return data
-}
-
-func main() {
-	if err := StartProxyServer(8880); err != nil {
-		log.Printf("[PROXY] failed to start proxy server: %v", err)
-	}
-	select {}
 }

@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package mitm
 
 import (
 	"encoding/binary"

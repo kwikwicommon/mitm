@@ -1,8 +1,9 @@
-package main
+package mitm
 
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,13 +31,14 @@ type SSERewriteRule struct {
 }
 
 type sseEvent struct {
-	hasData   bool
-	event     string
-	data      string
-	id        string
-	retry     string
-	raw       []byte
-	rawFields []sseRawField
+	hasData      bool
+	event        string
+	data         string
+	id           string
+	retry        string
+	raw          []byte
+	rawFields    []sseRawField
+	matchedRules []string
 }
 
 type sseRawField struct {
@@ -45,15 +47,17 @@ type sseRawField struct {
 }
 
 type SSEEventData struct {
-	MessageID int64     `json:"messageId"`
-	RequestID int64     `json:"requestId"`
-	Timestamp time.Time `json:"timestamp"`
-	Event     string    `json:"event"`
-	Data      string    `json:"data"`
-	ID        string    `json:"id,omitempty"`
-	Retry     string    `json:"retry,omitempty"`
-	Size      int       `json:"size"`
-	Dropped   bool      `json:"dropped"`
+	policyEventMetadata
+	MatchedRuleIDs []string  `json:"matchedRuleIds,omitempty"`
+	MessageID      int64     `json:"messageId"`
+	RequestID      int64     `json:"requestId"`
+	Timestamp      time.Time `json:"timestamp"`
+	Event          string    `json:"event"`
+	Data           string    `json:"data"`
+	ID             string    `json:"id,omitempty"`
+	Retry          string    `json:"retry,omitempty"`
+	Size           int       `json:"size"`
+	Dropped        bool      `json:"dropped"`
 }
 
 func SetSSERewriteRules(rulesJSON string) error {
@@ -76,6 +80,25 @@ func SetSSERewriteRules(rulesJSON string) error {
 	return nil
 }
 
+func validateSSERules(rules []SSERewriteRule) error {
+	if len(rules) > 128 {
+		return fmt.Errorf("at most 128 SSE rewrite rules are supported")
+	}
+	for index, rule := range rules {
+		for _, pattern := range []string{rule.EventPattern, rule.DataPattern} {
+			if len(pattern) > 4096 {
+				return fmt.Errorf("SSE rule %d exceeds the pattern limit", index+1)
+			}
+			if rule.UseRegex && pattern != "" {
+				if _, err := regexp.Compile(pattern); err != nil {
+					return fmt.Errorf("invalid SSE rewrite rule %d: %w", index+1, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func rewriteSSEResponse(resp *http.Response, requestIDs ...int64) error {
 	if resp == nil || resp.Header == nil || !isSSEResponse(resp.Header) {
 		return nil
@@ -85,38 +108,65 @@ func rewriteSSEResponse(resp *http.Response, requestIDs ...int64) error {
 	if len(requestIDs) > 0 {
 		requestID = requestIDs[0]
 	}
-	sseRewriteRulesMu.RLock()
-	rules := append([]SSERewriteRule(nil), sseRewriteRules...)
-	sseRewriteRulesMu.RUnlock()
-	if len(rules) == 0 && (requestID == 0 || !hasDartCallback()) {
+	ctx := context.Background()
+	if resp.Request != nil {
+		ctx = resp.Request.Context()
+	}
+	return rewriteSSEResponseWithContext(ctx, resp, requestID)
+}
+
+func rewriteSSEResponseWithContext(ctx context.Context, resp *http.Response, requestID int64) error {
+	if resp == nil || !isSSEResponse(resp.Header) {
+		return nil
+	}
+	program := policyFromContext(ctx)
+	if program == nil && requestID != 0 {
+		program = policyForRequest(requestID)
+	}
+	ctx = contextWithPolicy(ctx, program)
+	var rules []SSERewriteRule
+	if program != nil {
+		rules = program.network.sse
+	} else {
+		sseRewriteRulesMu.RLock()
+		rules = append([]SSERewriteRule(nil), sseRewriteRules...)
+		sseRewriteRulesMu.RUnlock()
+	}
+	consumer := runtimeEventConsumerFromContext(ctx)
+	if len(rules) == 0 && (requestID == 0 || !consumer.available()) {
 		return nil
 	}
 
-	resp.Body = newStreamingSSEBody(resp.Body, requestID, rules)
+	resp.Body = newStreamingSSEBody(resp.Body, requestID, rules, withRuntimeEventConsumer(ctx, consumer))
 	resp.ContentLength = -1
 	resp.Header.Del("Content-Length")
 	return nil
 }
 
-func newStreamingSSEBody(source io.ReadCloser, requestID int64, rules []SSERewriteRule) io.ReadCloser {
+func newStreamingSSEBody(source io.ReadCloser, requestID int64, rules []SSERewriteRule, contexts ...context.Context) io.ReadCloser {
+	parent := streamingContext(contexts)
+	ctx, cancel := context.WithCancel(withRuntimeEventConsumer(parent, runtimeEventConsumerFromContext(parent)))
 	reader, writer := io.Pipe()
 	go func() {
-		err := streamSSEBody(source, writer, requestID, rules)
+		defer cancel()
+		err := streamSSEBody(ctx, source, writer, requestID, rules)
 		if err != nil {
 			_ = writer.CloseWithError(err)
 			return
 		}
 		_ = writer.Close()
 	}()
-	return &streamingSSEBody{PipeReader: reader, source: source}
+	return &streamingSSEBody{PipeReader: reader, source: source, cancel: cancel}
 }
 
 type streamingSSEBody struct {
 	*io.PipeReader
 	source io.ReadCloser
+	cancel context.CancelFunc
 }
 
 func (b *streamingSSEBody) Close() error {
+	b.cancel()
 	err := b.PipeReader.Close()
 	if b.source != nil {
 		if sourceErr := b.source.Close(); err == nil {
@@ -126,13 +176,13 @@ func (b *streamingSSEBody) Close() error {
 	return err
 }
 
-func streamSSEBody(source io.ReadCloser, writer *io.PipeWriter, requestID int64, rules []SSERewriteRule) error {
+func streamSSEBody(ctx context.Context, source io.ReadCloser, writer *io.PipeWriter, requestID int64, rules []SSERewriteRule) error {
 	if source == nil {
 		return nil
 	}
 	defer source.Close()
 	reader := bufio.NewScanner(source)
-	reader.Buffer(make([]byte, 4096), maxSSERewriteBodyBytes+2)
+	reader.Buffer(make([]byte, 4096), sseBodyLimit()+2)
 	reader.Split(splitSSEStreamLine)
 	var eventBuffer bytes.Buffer
 
@@ -151,7 +201,7 @@ func streamSSEBody(source io.ReadCloser, writer *io.PipeWriter, requestID int64,
 			events[0].raw = payload
 		}
 		for _, event := range events {
-			rendered, err := processStreamingSSEEvent(requestID, event, rules)
+			rendered, err := processStreamingSSEEvent(requestID, event, rules, ctx)
 			if err != nil {
 				return err
 			}
@@ -167,8 +217,8 @@ func streamSSEBody(source io.ReadCloser, writer *io.PipeWriter, requestID int64,
 
 	for reader.Scan() {
 		line := reader.Bytes()
-		if eventBuffer.Len()+len(line) > maxSSERewriteBodyBytes {
-			return fmt.Errorf("SSE event exceeds streaming limit of %d bytes", maxSSERewriteBodyBytes)
+		if eventBuffer.Len()+len(line) > sseBodyLimit() {
+			return fmt.Errorf("SSE event exceeds streaming limit of %d bytes", sseBodyLimit())
 		}
 		eventBuffer.Write(line)
 		if len(bytes.TrimRight(line, "\r\n")) == 0 {
@@ -210,7 +260,8 @@ func splitSSEStreamLine(data []byte, atEOF bool) (int, []byte, error) {
 	return 0, nil, nil
 }
 
-func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewriteRule) ([]byte, error) {
+func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewriteRule, contexts ...context.Context) ([]byte, error) {
+	ctx := streamingContext(contexts)
 	if len(event.raw) > 0 && !event.hasData {
 		return event.raw, nil
 	}
@@ -224,6 +275,10 @@ func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewrit
 		}
 		if !matched {
 			continue
+		}
+		if rule.ID != "" {
+			nextEvent.matchedRules = append(nextEvent.matchedRules, rule.ID)
+			rewrittenEvent.matchedRules = nextEvent.matchedRules
 		}
 		if rule.Drop {
 			log.Printf("[PROXY] dropped SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
@@ -240,21 +295,23 @@ func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewrit
 
 	messageID := nextNativeStreamMessageID()
 	if dropped {
-		emitSSEEvent(messageID, requestID, rewrittenEvent, true, false)
+		emitSSEEvent(messageID, requestID, rewrittenEvent, true, false, ctx)
 		return nil, nil
 	}
-	action := emitSSEEvent(messageID, requestID, rewrittenEvent, false, true)
+	action := emitSSEEvent(messageID, requestID, rewrittenEvent, false, true, ctx)
 	switch action.Type {
 	case "drop":
-		emitSSEEvent(nextNativeStreamMessageID(), requestID, rewrittenEvent, true, false)
+		if policyFromContext(ctx) == nil {
+			emitSSEEvent(nextNativeStreamMessageID(), requestID, rewrittenEvent, true, false, ctx)
+		}
 		return nil, nil
 	case "modify":
 		modifiedBody := resolveActionBody(action)
-		if len(modifiedBody) > maxSSERewriteBodyBytes {
+		if len(modifiedBody) > sseBodyLimit() {
 			return nil, fmt.Errorf(
 				"modified SSE event payload %d exceeds %d bytes",
 				len(modifiedBody),
-				maxSSERewriteBodyBytes,
+				sseBodyLimit(),
 			)
 		}
 		rewrittenEvent.data = string(modifiedBody)
@@ -264,33 +321,49 @@ func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewrit
 		return event.raw, nil
 	}
 	rendered := renderSSEEvents([]sseEvent{rewrittenEvent})
-	if len(rendered) > maxSSERewriteBodyBytes {
+	if len(rendered) > sseBodyLimit() {
 		return nil, fmt.Errorf(
 			"rewritten SSE event payload %d exceeds %d bytes",
 			len(rendered),
-			maxSSERewriteBodyBytes,
+			sseBodyLimit(),
 		)
 	}
 	return rendered, nil
 }
 
-func emitSSEEvent(messageID int64, requestID int64, event sseEvent, dropped bool, allowInterception bool) Action {
-	if requestID == 0 || !hasDartCallback() {
+func emitSSEEvent(messageID int64, requestID int64, event sseEvent, dropped bool, allowInterception bool, contexts ...context.Context) Action {
+	ctx := streamingContext(contexts)
+	consumer := runtimeEventConsumerFromContext(ctx)
+	if requestID == 0 || !consumer.available() {
 		return Action{Type: "continue"}
 	}
 	if event.event == "" {
 		event.event = "message"
 	}
 	data := SSEEventData{
-		MessageID: messageID,
-		RequestID: requestID,
-		Timestamp: time.Now(),
-		Event:     event.event,
-		Data:      event.data,
-		ID:        event.id,
-		Retry:     event.retry,
-		Size:      len(event.data),
-		Dropped:   dropped,
+		MessageID:      messageID,
+		RequestID:      requestID,
+		Timestamp:      time.Now(),
+		Event:          event.event,
+		Data:           event.data,
+		ID:             event.id,
+		Retry:          event.retry,
+		Size:           len(event.data),
+		Dropped:        dropped,
+		MatchedRuleIDs: event.matchedRules,
+	}
+	if program := policyFromContext(ctx); program != nil {
+		data.PolicyRevision = program.Revision
+		hold, ruleID := program.config.StreamBreakpoints.match(requestID, "sse_event", "server_to_client", streamPolicyPreview(data.Data, data.Event), program.evaluate)
+		if hold && allowInterception && !dropped {
+			ctx = withRuntimeEventConsumer(ctx, consumer)
+			return program.hold(ctx, messageID, "sse_event", ruleID, func(pending *breakpointEvent) bool {
+				data.Breakpoint = pending
+				return emitNativePolicyEventForConsumer(consumer, messageID, "sse_event", data)
+			})
+		}
+		emitNativePolicyEventForConsumer(consumer, messageID, "sse_event", data)
+		return Action{Type: "continue"}
 	}
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
@@ -298,17 +371,19 @@ func emitSSEEvent(messageID int64, requestID int64, event sseEvent, dropped bool
 		return Action{Type: "continue"}
 	}
 	if !allowInterception || !isRequestInterceptionEnabled() || dropped {
-		dispatchDartCallback(messageID, "sse_event", string(jsonBytes))
+		consumer.dispatch(messageID, "sse_event", string(jsonBytes))
 		return Action{Type: "continue"}
 	}
 
 	ch := make(chan Action, 1)
-	pendingRequests.Store(messageID, ch)
-	if !dispatchDartCallback(messageID, "sse_event", string(jsonBytes)) {
+	if !consumer.registerPendingAction(messageID, ch) {
+		return Action{Type: "continue"}
+	}
+	if !consumer.dispatch(messageID, "sse_event", string(jsonBytes)) {
 		pendingRequests.Delete(messageID)
 		return Action{Type: "continue"}
 	}
-	return waitForPendingAction(messageID, ch, "SSE event")
+	return waitForPendingActionWithContext(withRuntimeEventConsumer(ctx, consumer), messageID, ch, "SSE event", pendingActionTimeout)
 }
 
 func canRewriteSSEBody(resp *http.Response) bool {
@@ -316,11 +391,11 @@ func canRewriteSSEBody(resp *http.Response) bool {
 		log.Printf("[PROXY] skipped SSE rewrite for unbounded stream")
 		return false
 	}
-	if resp.ContentLength > maxSSERewriteBodyBytes {
+	if resp.ContentLength > int64(sseBodyLimit()) {
 		log.Printf(
 			"[PROXY] skipped SSE rewrite because body size %d exceeds %d bytes",
 			resp.ContentLength,
-			maxSSERewriteBodyBytes,
+			sseBodyLimit(),
 		)
 		return false
 	}
@@ -331,13 +406,13 @@ func readLimitedSSEBody(body io.ReadCloser) ([]byte, error) {
 	if body == nil {
 		return nil, nil
 	}
-	limitedReader := io.LimitReader(body, maxSSERewriteBodyBytes+1)
+	limitedReader := io.LimitReader(body, int64(sseBodyLimit())+1)
 	bodyBytes, err := io.ReadAll(limitedReader)
 	if err != nil {
 		return nil, err
 	}
-	if len(bodyBytes) > maxSSERewriteBodyBytes {
-		return nil, fmt.Errorf("SSE body exceeds rewrite limit of %d bytes", maxSSERewriteBodyBytes)
+	if len(bodyBytes) > sseBodyLimit() {
+		return nil, fmt.Errorf("SSE body exceeds rewrite limit of %d bytes", sseBodyLimit())
 	}
 	return bodyBytes, nil
 }
@@ -383,11 +458,11 @@ func applySSERulesToPayload(payload []byte, rules []SSERewriteRule) ([]byte, boo
 		return payload, false, nil
 	}
 	rendered := renderSSEEvents(rewrittenEvents)
-	if len(rendered) > maxSSERewriteBodyBytes {
+	if len(rendered) > sseBodyLimit() {
 		return nil, false, fmt.Errorf(
 			"rewritten SSE body %d exceeds %d bytes",
 			len(rendered),
-			maxSSERewriteBodyBytes,
+			sseBodyLimit(),
 		)
 	}
 	return rendered, true, nil

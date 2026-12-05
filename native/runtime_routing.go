@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"context"
@@ -27,6 +27,7 @@ type ReverseProxyRule struct {
 	MatchScheme     string `json:"matchScheme,omitempty"`
 	TargetURL       string `json:"targetUrl"`
 	PreserveHost    bool   `json:"preserveHost,omitempty"`
+	LocalEntry      bool   `json:"localEntry,omitempty"`
 }
 
 type PortForwardRule struct {
@@ -39,10 +40,21 @@ type PortForwardRule struct {
 }
 
 func SetReverseProxyRules(rulesJSON string) error {
+	rules, err := compileReverseProxyRules(rulesJSON)
+	if err != nil {
+		return err
+	}
+	reverseProxyRulesMu.Lock()
+	reverseProxyRules = rules
+	reverseProxyRulesMu.Unlock()
+	return nil
+}
+
+func compileReverseProxyRules(rulesJSON string) ([]ReverseProxyRule, error) {
 	var rules []ReverseProxyRule
 	if strings.TrimSpace(rulesJSON) != "" {
 		if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -51,16 +63,16 @@ func SetReverseProxyRules(rulesJSON string) error {
 	}
 	for _, issue := range inspectReverseProxyRules(rules) {
 		if issue.Severity == "error" {
-			return fmt.Errorf("%s: %s", issue.Code, issue.Message)
+			return nil, fmt.Errorf("%s: %s", issue.Code, issue.Message)
 		}
 	}
-	reverseProxyRulesMu.Lock()
-	reverseProxyRules = rules
-	reverseProxyRulesMu.Unlock()
-	return nil
+	return rules, nil
 }
 
 func SetPortForwardRules(rulesJSON string) error {
+	if deviceCaptureRuntime() {
+		return fmt.Errorf("port forwarding listeners are unavailable in device capture")
+	}
 	var rules []PortForwardRule
 	if strings.TrimSpace(rulesJSON) != "" {
 		if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
@@ -77,17 +89,53 @@ func SetPortForwardRules(rulesJSON string) error {
 	return nil
 }
 
-func applyReverseProxyRule(req *http.Request) *http.Request {
-	reverseProxyRulesMu.RLock()
-	rules := append([]ReverseProxyRule(nil), reverseProxyRules...)
-	reverseProxyRulesMu.RUnlock()
-
-	if req == nil || req.URL == nil || len(rules) == 0 {
-		return req
+// acceptLocalReverseProxyRequest admits origin-form requests only when they
+// match an explicitly configured loopback entry.
+func acceptLocalReverseProxyRequest(req *http.Request) bool {
+	peer, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err != nil || !net.ParseIP(peer).IsLoopback() {
+		return false
+	}
+	candidate := *req.URL
+	candidate.Scheme = "http"
+	candidate.Host = req.Host
+	if candidate.Hostname() != "127.0.0.1" {
+		return false
 	}
 
-	for _, rule := range rules {
-		if !rule.Enabled || !matchesReverseProxyRoute(rule, req.URL) {
+	for _, rule := range reverseRulesForContext(req.Context()) {
+		if rule.Enabled && rule.LocalEntry && matchesReverseProxyRoute(rule, &candidate) {
+			req.URL = &candidate
+			return true
+		}
+	}
+	return false
+}
+
+func reverseRulesForContext(ctx context.Context) []ReverseProxyRule {
+	if network := activeNetworkPolicy(ctx); network != nil {
+		return network.reverse
+	}
+	reverseProxyRulesMu.RLock()
+	defer reverseProxyRulesMu.RUnlock()
+	return append([]ReverseProxyRule(nil), reverseProxyRules...)
+}
+
+func applyReverseProxyRule(req *http.Request) *http.Request {
+	return routeReverseProxyRequest(req, false)
+}
+
+// Local entries are listener routes and remain active when policy execution is silent.
+func applyLocalReverseProxyEntry(req *http.Request) *http.Request {
+	return routeReverseProxyRequest(req, true)
+}
+
+func routeReverseProxyRequest(req *http.Request, localEntryOnly bool) *http.Request {
+	if req == nil || req.URL == nil {
+		return req
+	}
+	for _, rule := range reverseRulesForContext(req.Context()) {
+		if !rule.Enabled || (localEntryOnly && !rule.LocalEntry) || !matchesReverseProxyRoute(rule, req.URL) {
 			continue
 		}
 
@@ -102,7 +150,11 @@ func applyReverseProxyRule(req *http.Request) *http.Request {
 			rewritten.URL.Scheme = targetURL.Scheme
 		}
 		rewritten.URL.Host = targetURL.Host
-		rewritten.URL.Path = joinURLPath(targetURL.Path, req.URL.Path)
+		suffix := req.URL.Path
+		if rule.LocalEntry {
+			suffix = strings.TrimPrefix(suffix, strings.TrimSuffix(rule.MatchPathPrefix, "/"))
+		}
+		rewritten.URL.Path = joinURLPath(targetURL.Path, suffix)
 		rewritten.URL.RawPath = ""
 		if targetURL.RawQuery != "" {
 			if rewritten.URL.RawQuery != "" {
@@ -252,12 +304,15 @@ func (m *portForwardListenerManager) serveForwardListener(key string, listener n
 		}
 
 		go func(conn net.Conn) {
+			policyPublishMu.Lock()
 			remoteAddress := m.remoteAddressForRule(key)
+			engine := engineForContext(nil)
+			policyPublishMu.Unlock()
 			if remoteAddress == "" {
 				_ = conn.Close()
 				return
 			}
-			resolved := trafficPolicyEngine.ResolveDialAddress(remoteAddress, nil)
+			resolved := engine.ResolveDialAddress(remoteAddress, nil)
 			dialCtx, cancel := contextWithDefaultTimeout(context.Background(), runtimeGatewayDialTimeout)
 			targetConn, dialErr := gatewayDialer().DialContext(dialCtx, "tcp", resolved.ResolvedAddress)
 			cancel()

@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"encoding/json"
@@ -67,6 +67,12 @@ func inspectReverseProxyRules(rules []ReverseProxyRule) []RoutingInspectionIssue
 	}
 	for index, raw := range rules {
 		left := normalizeReverseProxyRule(raw)
+		if left.LocalEntry && (left.MatchHost != "127.0.0.1" ||
+			left.MatchScheme != "http" || !strings.HasPrefix(left.MatchPathPrefix, "/__forcesniff/") ||
+			strings.Trim(left.MatchPathPrefix, "/") == "__forcesniff") {
+			add("reverse_proxy_invalid_local_entry", "error",
+				"Local reverse proxy entries require 127.0.0.1, HTTP, and a path under /__forcesniff/.", left.ID)
+		}
 		if !left.Enabled {
 			continue
 		}

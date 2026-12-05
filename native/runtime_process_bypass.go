@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"net"
@@ -36,6 +36,9 @@ func setProcessPolicy(targeted bool, allowlist []string) {
 }
 
 func processAllowsMitm(req *http.Request) bool {
+	if mobileTunnelConnect(req) {
+		return true
+	}
 	processBypass.mu.RLock()
 	targeted := processBypass.targeted
 	processBypass.mu.RUnlock()

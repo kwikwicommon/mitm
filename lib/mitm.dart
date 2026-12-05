@@ -1,16 +1,34 @@
-import 'src/proxy_runtime_core.dart';
-import 'src/runtime_models.dart';
 import 'src/ai_run_bridge.dart';
+import 'src/mobile_tunnel_bridge.dart';
+import 'src/proxy_runtime_core.dart';
+import 'src/proxy_runtime_transport.dart';
+import 'src/runtime_models.dart';
 
+export 'src/ai_run_bridge.dart';
+export 'src/mobile_tunnel_bridge.dart';
+export 'src/proxy_runtime_transport.dart';
 export 'src/runtime_library_resolver.dart'
     show ProxyRuntimeCompatibility, ProxyRuntimeCompatibilityReport;
 export 'src/runtime_models.dart';
-export 'src/ai_run_bridge.dart';
 
 class ProxyPlugin {
   static final ProxyRuntimeCore _runtimeCore = ProxyRuntimeCore();
+
+  static void installRuntime(ProxyRuntimeTransport transport) {
+    _runtimeCore.installRuntime(transport);
+  }
+
   static ForceSniffAiRunBridge createAiRunBridge() =>
-      ForceSniffAiRunBridge(_runtimeCore.runtimeLibrary);
+      ForceSniffAiRunBridge(_runtimeCore.transport);
+
+  static MobileTunnelBridge createMobileTunnelBridge() {
+    if (nativeManifest?.features.contains('mobile_http3_source') != true) {
+      throw UnsupportedError(
+        'The loaded MITM runtime does not support mobile QUIC sources.',
+      );
+    }
+    return MobileTunnelBridge(_runtimeCore.transport);
+  }
 
   static bool get isSupported => _runtimeCore.isSupported;
 
@@ -35,7 +53,7 @@ class ProxyPlugin {
   }
 
   static void registerCallback(
-    void Function(int id, String type, String json) callback,
+    void Function(int id, String type, Map<String, dynamic> payload) callback,
   ) {
     _runtimeCore.registerCallback(callback);
   }
@@ -56,14 +74,6 @@ class ProxyPlugin {
     return _runtimeCore.stopProxy();
   }
 
-  static RequestData? getNextRequest() {
-    return _runtimeCore.getNextRequest();
-  }
-
-  static ResponseData? getNextResponse() {
-    return _runtimeCore.getNextResponse();
-  }
-
   static Future<void> setSSLBypassList(List<String> domains) {
     return _runtimeCore.setSSLBypassList(domains);
   }
@@ -75,6 +85,12 @@ class ProxyPlugin {
   static Future<void> setUpstreamProxyBypassList(List<String> patterns) {
     return _runtimeCore.setUpstreamProxyBypassList(patterns);
   }
+
+  static Future<void> setGatewayDomainRules(List<Map<String, dynamic>> rules) =>
+      _runtimeCore.setGatewayDomainRules(rules);
+
+  static bool get supportsGatewayDomainRules =>
+      _runtimeCore.supportsGatewayDomainRules;
 
   static Future<void> setWebSocketFrameRules(List<Map<String, dynamic>> rules) {
     return _runtimeCore.setWebSocketFrameRules(rules);
@@ -97,6 +113,13 @@ class ProxyPlugin {
       payloadBase64,
     );
   }
+
+  static Future<Map<String, Object?>> setCaptureMode(
+    Map<String, dynamic> mode,
+  ) => _runtimeCore.setCaptureMode(mode);
+
+  static Map<String, Object?> captureModeState() =>
+      _runtimeCore.captureModeState();
 
   static Future<void> setThrottleConfig(Map<String, dynamic>? config) {
     return _runtimeCore.setThrottleConfig(config);

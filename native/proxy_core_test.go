@@ -1,6 +1,8 @@
-package main
+package mitm
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -9,11 +11,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+	xproxy "golang.org/x/net/proxy"
 )
 
 type callbackEvent struct {
@@ -132,6 +138,8 @@ func TestForceSniffNativeProxySmoke(t *testing.T) {
 			ResumeRequest(id, marshalAction(t, Action{Type: "continue"}))
 		case "pending_complete":
 			// Completion notifications do not require another action.
+		case "response_final":
+			// The final capture follows the response decision.
 		default:
 			t.Errorf("unexpected callback type %q", messageType)
 		}
@@ -313,24 +321,6 @@ func TestDisablingRequestInterceptionReleasesPendingAction(t *testing.T) {
 	}
 }
 
-func TestNativeCallbackStateRejectsStaleGeneration(t *testing.T) {
-	state := newNativeCallbackState()
-	firstGeneration := state.set(100)
-	secondGeneration := state.set(200)
-
-	if _, ok := state.begin(firstGeneration); ok {
-		t.Fatal("expected stale callback generation to be rejected")
-	}
-	ptr, ok := state.begin(secondGeneration)
-	if !ok {
-		t.Fatal("expected active callback generation to begin")
-	}
-	if ptr != 200 {
-		t.Fatalf("expected callback pointer 200, got %d", ptr)
-	}
-	state.end()
-}
-
 func TestSetSSLBypassNormalizesDomains(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
@@ -356,33 +346,6 @@ func TestSetSSLBypassNormalizesDomains(t *testing.T) {
 	defer sslBypassMutex.RUnlock()
 	if len(sslBypassList) != 3 {
 		t.Fatalf("expected normalized bypass list to contain 3 entries, got %d: %v", len(sslBypassList), sslBypassList)
-	}
-}
-
-func TestLegacyCachesAreBounded(t *testing.T) {
-	resetProxyStateForTest()
-	t.Cleanup(resetProxyStateForTest)
-
-	for i := 0; i < legacyCacheLimit+5; i++ {
-		cacheRequestData(RequestData{ID: int64(i)})
-		cacheResponseData(ResponseData{RequestID: int64(i)})
-	}
-
-	cacheMutex.Lock()
-	requestCount := len(requestCache)
-	responseCount := len(responseCache)
-	firstRequestID := requestCache[0].ID
-	firstResponseID := responseCache[0].RequestID
-	cacheMutex.Unlock()
-
-	if requestCount != legacyCacheLimit {
-		t.Fatalf("expected request cache limit %d, got %d", legacyCacheLimit, requestCount)
-	}
-	if responseCount != legacyCacheLimit {
-		t.Fatalf("expected response cache limit %d, got %d", legacyCacheLimit, responseCount)
-	}
-	if firstRequestID != 5 || firstResponseID != 5 {
-		t.Fatalf("expected oldest cache entries to be evicted, got request %d response %d", firstRequestID, firstResponseID)
 	}
 }
 
@@ -522,6 +485,8 @@ func TestResponseInterceptionHoldsUntilResume(t *testing.T) {
 			}
 		case "pending_complete":
 			// Request completion may arrive while the response is still held.
+		case "response_final":
+			// The final capture follows the response decision.
 		default:
 			t.Errorf("unexpected callback type %q", messageType)
 		}
@@ -581,6 +546,512 @@ func TestResponseInterceptionHoldsUntilResume(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for held response to resume")
 	}
+}
+
+func TestResponsePolicyPreservesLargeAndStreamingBodies(t *testing.T) {
+	resetProxyStateForTest()
+	t.Cleanup(resetProxyStateForTest)
+	large := strings.Repeat("x", maxCapturedBodyPreviewBytes+10)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Remove", "old")
+		if req.URL.Path == "/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: untouched\n\n")
+			return
+		}
+		if req.URL.Path == "/large" {
+			w.Header().Set("Content-Length", fmt.Sprint(len(large)))
+			_, _ = io.WriteString(w, large)
+			return
+		}
+		w.Header().Set("ETag", `"old"`)
+		_, _ = io.WriteString(w, "original")
+	}))
+	defer upstream.Close()
+	observations := &callbackRecorder{}
+	SetDartCallback(func(id int64, kind, payload string) {
+		switch kind {
+		case "request", "sse_event":
+			ResumeRequest(id, `{"type":"continue"}`)
+		case "response":
+			var response ResponseData
+			if err := json.Unmarshal([]byte(payload), &response); err != nil {
+				t.Error(err)
+				ResumeRequest(id, `{"type":"continue"}`)
+				return
+			}
+			if !response.ResponseMutable || response.ResponseBodyWritable == response.BodyTruncated {
+				t.Errorf("unexpected response interception flags: %#v", response)
+			}
+			ResumeRequest(id, `{"type":"hold","timeoutMs":1000,"preparedResponse":{"type":"modify","statusCode":201,"headers":{"X-Rewrite":"yes"},"removeHeaders":["X-Remove"],"replaceBody":true}}`)
+			ResumeRequest(id, `{"type":"modify","headers":{"X-Manual":"yes"}}`)
+		case "response_final", "response_observe":
+			var response ResponseData
+			if err := json.Unmarshal([]byte(payload), &response); err != nil {
+				t.Error(err)
+				return
+			}
+			observations.add(callbackEvent{ID: id, Type: kind, Response: &response})
+		}
+	})
+	port := reservePort(t)
+	if err := StartProxyServer(port); err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	for _, item := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/full", "", 201}, {"/large", large, 201}, {"/stream", "data: untouched\n\n", 200},
+	} {
+		response, err := client.Get(upstream.URL + item.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.path != "/stream" && (response.Header.Get("X-Rewrite") != "yes" || response.Header.Get("X-Manual") != "yes" || response.Header.Get("X-Remove") != "") {
+			t.Fatalf("rewritten response headers: %#v", response.Header)
+		}
+		if item.path == "/full" && (response.Header.Get("ETag") != "" || response.ContentLength != 0) {
+			t.Fatalf("body replacement retained stale metadata: %#v", response.Header)
+		}
+		assertHTTPResponse(t, response, item.status, item.body)
+	}
+	observations.waitFor(t, "final empty response", func(event callbackEvent) bool {
+		return event.Type == "response_final" && event.Response.StatusCode == 201 && event.Response.BodySize == 0
+	})
+	observations.waitFor(t, "read-only SSE response", func(event callbackEvent) bool {
+		return event.Type == "response_observe" && event.Response.IsSSE && !event.Response.ResponseMutable
+	})
+}
+
+func TestClientTLSRejectionIsCapturedAndSSLBypassPreservesServerTLS(t *testing.T) {
+	resetProxyStateForTest()
+	t.Cleanup(resetProxyStateForTest)
+	installTestCaptureRoot(t)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "upstream TLS")
+	}))
+	defer upstream.Close()
+	rejected := make(chan RequestData, 1)
+	SetDartCallback(func(id int64, kind, payload string) {
+		if kind == "request" || kind == "response" {
+			ResumeRequest(id, `{"type":"continue"}`)
+		}
+		if kind != "request_observe" {
+			return
+		}
+		var request RequestData
+		if err := json.Unmarshal([]byte(payload), &request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.SourceProvenance["clientTlsFailure"] != nil {
+			select {
+			case rejected <- request:
+			default:
+			}
+		}
+	})
+	port := reservePort(t)
+	if err := StartProxyServer(port); err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()},
+	}
+	client := &http.Client{Transport: transport, Timeout: 4 * time.Second}
+	if response, err := client.Get(upstream.URL); err == nil {
+		response.Body.Close()
+		t.Fatal("the untrusted client accepted the interception certificate")
+	}
+	select {
+	case request := <-rejected:
+		if request.Host != "127.0.0.1" || request.Method != "CONNECT" {
+			t.Fatalf("unexpected rejection capture: %#v", request)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing client TLS rejection capture")
+	}
+	if err := SetSSLBypass(`["127.0.0.1"]`); err != nil {
+		t.Fatal(err)
+	}
+	bypass := upstream.Client().Transport.(*http.Transport).Clone()
+	bypass.Proxy = http.ProxyURL(proxyURL)
+	defer bypass.CloseIdleConnections()
+	response, err := (&http.Client{Transport: bypass, Timeout: 4 * time.Second}).Get(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.TLS.PeerCertificates) == 0 || !response.TLS.PeerCertificates[0].Equal(upstream.Certificate()) {
+		t.Fatal("SSL Bypass did not preserve the origin certificate")
+	}
+	assertHTTPResponse(t, response, 200, "upstream TLS")
+}
+
+func TestWebSocketLiveRulesEditingAndInjection(t *testing.T) {
+	resetProxyStateForTest()
+	t.Cleanup(resetProxyStateForTest)
+	t.Cleanup(func() { _ = SetWebSocketFrameRules("") })
+	frames := make(chan WebSocketFrameData, 16)
+	SetDartCallback(func(id int64, kind, payload string) {
+		switch kind {
+		case "request", "response":
+			ResumeRequest(id, `{"type":"continue"}`)
+		case "websocket_frame":
+			frame := WebSocketFrameData{}
+			if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+				t.Error(err)
+				return
+			}
+			if frame.Direction == webSocketDirectionClientToServer && frame.Text == "rewritten" {
+				ResumeRequest(id, `{"type":"modify","body":"edited"}`)
+			} else {
+				ResumeRequest(id, `{"type":"continue"}`)
+			}
+			frames <- frame
+		}
+	})
+	if err := SetWebSocketFrameRules(`[{"id":"rewrite","host":"127.0.0.1","direction":"client_to_server","opcode":1,"pattern":"original","replacement":"rewritten"}]`); err != nil {
+		t.Fatal(err)
+	}
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		for {
+			op, body, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(op, body); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	port := reservePort(t)
+	if err := StartProxyServer(port); err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	dialer := &websocket.Dialer{Proxy: http.ProxyURL(proxyURL), HandshakeTimeout: 5 * time.Second}
+	conn, _, err := dialer.Dial("ws://"+strings.TrimPrefix(upstream.URL, "http://"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	op, data, err := conn.ReadMessage()
+	if err != nil || op != websocket.TextMessage || string(data) != "edited" {
+		t.Fatalf("upstream echo after rule and breakpoint: op=%d data=%q err=%v", op, data, err)
+	}
+	var frame WebSocketFrameData
+	select {
+	case frame = <-frames:
+		if frame.RequestID == 0 || frame.Text != "rewritten" {
+			t.Fatalf("unexpected captured frame: %#v", frame)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no WebSocket frame observed")
+	}
+	if !SendWebSocketMessage(frame.RequestID, webSocketDirectionClientToServer, websocket.TextMessage, base64.StdEncoding.EncodeToString([]byte("replayed"))) {
+		t.Fatal("could not send to the active WebSocket connection")
+	}
+	op, data, err = conn.ReadMessage()
+	if err != nil || op != websocket.TextMessage || string(data) != "replayed" {
+		t.Fatalf("upstream echo after injection: op=%d data=%q err=%v", op, data, err)
+	}
+}
+
+func TestLocalReverseProxyEntryCapturesOriginRequests(t *testing.T) {
+	resetProxyStateForTest()
+	t.Cleanup(resetProxyStateForTest)
+	installTestCaptureRoot(t)
+	reverseProxyRulesMu.Lock()
+	previous := reverseProxyRules
+	reverseProxyRulesMu.Unlock()
+	t.Cleanup(func() {
+		reverseProxyRulesMu.Lock()
+		reverseProxyRules = previous
+		reverseProxyRulesMu.Unlock()
+	})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.RequestURI())
+	})
+	httpUpstream := httptest.NewServer(handler)
+	defer httpUpstream.Close()
+	httpsUpstream := httptest.NewTLSServer(handler)
+	defer httpsUpstream.Close()
+	rules, _ := json.Marshal([]ReverseProxyRule{
+		{ID: "http", Enabled: true, LocalEntry: true, MatchHost: "127.0.0.1", MatchPathPrefix: "/__forcesniff/http", MatchScheme: "http", TargetURL: httpUpstream.URL + "/api"},
+		{ID: "https", Enabled: true, LocalEntry: true, MatchHost: "127.0.0.1", MatchPathPrefix: "/__forcesniff/https", MatchScheme: "http", TargetURL: httpsUpstream.URL + "/api"},
+	})
+	if err := SetReverseProxyRules(string(rules)); err != nil {
+		t.Fatal(err)
+	}
+	observed := &callbackRecorder{}
+	SetDartCallback(func(id int64, event, payload string) {
+		switch event {
+		case "request":
+			req := &RequestData{}
+			if err := json.Unmarshal([]byte(payload), req); err != nil {
+				t.Error(err)
+			} else {
+				observed.add(callbackEvent{ID: id, Type: event, Request: req})
+			}
+			ResumeRequest(id, `{"type":"continue"}`)
+		case "response":
+			ResumeRequest(id, `{"type":"continue"}`)
+		}
+	})
+	port := reservePort(t)
+	if err := StartProxyServer(port); err != nil {
+		t.Fatal(err)
+	}
+	runtimeProxyGateway.mu.Lock()
+	runtimeProxyGateway.httpTransport.RegisterProtocol("https", httpsUpstream.Client().Transport)
+	if runtimeProxyGateway.http3Transport != nil {
+		_ = runtimeProxyGateway.http3Transport.Close()
+		runtimeProxyGateway.http3Transport = nil
+	}
+	runtimeProxyGateway.mu.Unlock()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	for _, scheme := range []string{"http", "https"} {
+		path := "/__forcesniff/" + scheme + "/items?enabled=1"
+		response, err := client.Get(base + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertHTTPResponse(t, response, 200, "/api/items?enabled=1")
+		observed.waitFor(t, "captured local reverse proxy request", func(event callbackEvent) bool {
+			return event.Request.URL == base+path
+		})
+	}
+	trusted := x509.NewCertPool()
+	root := mitmProxy.GetCertificate()
+	trusted.AddCert(&root)
+	secureTransport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: trusted}, DisableKeepAlives: true}
+	defer secureTransport.CloseIdleConnections()
+	secureClient := &http.Client{Transport: secureTransport, Timeout: 5 * time.Second}
+	secureURL := fmt.Sprintf("https://127.0.0.1:%d/__forcesniff/https/tls?enabled=1", port)
+	secureResponse, err := secureClient.Get(secureURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secureResponse.TLS == nil {
+		t.Fatal("local client did not negotiate TLS")
+	}
+	assertHTTPResponse(t, secureResponse, 200, "/api/tls?enabled=1")
+	observed.waitFor(t, "captured request from HTTPS reverse entry", func(event callbackEvent) bool {
+		return event.Request.URL == base+"/__forcesniff/https/tls?enabled=1"
+	})
+	if err := SetSSLBypass(`["127.0.0.1"]`); err != nil {
+		t.Fatal(err)
+	}
+	defer SetSSLBypass(`[]`)
+	for _, entry := range []struct {
+		name   string
+		client *http.Client
+		url    string
+	}{
+		{"plain", client, base + "/__forcesniff/http/bypassed?enabled=1"},
+		{"tls", secureClient, fmt.Sprintf("https://127.0.0.1:%d/__forcesniff/http/bypassed?enabled=1", port)},
+	} {
+		t.Run("SSL bypass preserves local "+entry.name+" entry", func(t *testing.T) {
+			response, err := entry.client.Get(entry.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertHTTPResponse(t, response, 200, "/api/bypassed?enabled=1")
+		})
+	}
+	unmatched, err := client.Get(base + "/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unmatched.Body.Close()
+	if unmatched.StatusCode != 400 {
+		t.Fatalf("unmatched origin status %d", unmatched.StatusCode)
+	}
+}
+
+func TestStreamingResponseHeadersArriveBeforeBodyEnds(t *testing.T) {
+	for _, name := range []string{"download", "sse"} {
+		t.Run(name, func(t *testing.T) {
+			resetProxyStateForTest()
+			t.Cleanup(resetProxyStateForTest)
+			release := make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			const size = 10 * 1024 * 1024
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if name == "sse" {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(size))
+				}
+				w.Header().Set("X-Test-Response", name)
+				w.WriteHeader(202)
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				if name == "sse" {
+					_, _ = io.WriteString(w, "data: test\n\n")
+				} else {
+					_, _ = io.Copy(w, strings.NewReader(strings.Repeat("x", size)))
+				}
+			}))
+			defer func() { upstream.CloseClientConnections(); upstream.Close() }()
+			observed := &callbackRecorder{}
+			SetDartCallback(func(id int64, event, payload string) {
+				switch event {
+				case "request", "sse_event", "response":
+					ResumeRequest(id, `{"type":"continue"}`)
+				}
+				if event == "response_headers" || event == "response_observe" || event == "response_final" {
+					data := &ResponseData{}
+					if err := json.Unmarshal([]byte(payload), data); err != nil {
+						t.Error(err)
+						return
+					}
+					observed.add(callbackEvent{ID: id, Type: event, Response: data})
+				}
+			})
+			port := reservePort(t)
+			if err := StartProxyServer(port); err != nil {
+				t.Fatal(err)
+			}
+			proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+			transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: 8 * time.Second}
+			done := make(chan error, 1)
+			go func() {
+				r, err := client.Get(upstream.URL)
+				if err == nil {
+					defer r.Body.Close()
+					_, err = io.Copy(io.Discard, r.Body)
+				}
+				done <- err
+			}()
+			var id int64
+			observed.waitFor(t, "early response headers", func(event callbackEvent) bool {
+				if event.Type != "response_headers" {
+					return false
+				}
+				id = event.ID
+				return event.Response.StatusCode == 202 &&
+					event.Response.BodySize == 0 && event.Response.IsSSE == (name == "sse")
+			})
+			select {
+			case err := <-done:
+				t.Fatalf("response finished before upstream released: %v", err)
+			default:
+			}
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			observed.waitFor(t, "completed response with the same ID", func(event callbackEvent) bool {
+				return event.ID == id && event.Type != "response_headers" &&
+					event.Response.StatusCode == 202 && event.Response.BodySize > 0
+			})
+		})
+	}
+}
+
+func TestResponsePolicyRewritesLoopbackHTTPS(t *testing.T) {
+	resetProxyStateForTest()
+	t.Cleanup(resetProxyStateForTest)
+	ca := installTestCaptureRoot(t)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.TLS == nil {
+			t.Error("origin did not receive TLS")
+		}
+		w.Header().Set("X-Original", "yes")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"from":"upstream"}`)
+	}))
+	defer upstream.Close()
+	SetDartCallback(func(id int64, kind, payload string) {
+		switch kind {
+		case "request":
+			ResumeRequest(id, `{"type":"continue"}`)
+		case "response":
+			var response ResponseData
+			if err := json.Unmarshal([]byte(payload), &response); err != nil || !response.ResponseMutable || !response.ResponseBodyWritable {
+				t.Errorf("response could not be mutated: %v, %s", err, payload)
+			}
+			ResumeRequest(id, `{"type":"modify","statusCode":201,"headers":{"X-Rewrite":"yes"},"removeHeaders":["X-Original"],"body":"{\"from\":\"rewrite\"}"}`)
+		}
+	})
+	port := reservePort(t)
+	if err := StartProxyServer(port); err != nil {
+		t.Fatal(err)
+	}
+	// Trust the fixture's certificate in this test transport only.
+	runtimeProxyGateway.mu.Lock()
+	runtimeProxyGateway.httpTransport.RegisterProtocol("https", upstream.Client().Transport)
+	if runtimeProxyGateway.http3Transport != nil {
+		_ = runtimeProxyGateway.http3Transport.Close()
+		runtimeProxyGateway.http3Transport = nil
+	}
+	runtimeProxyGateway.mu.Unlock()
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost"}, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 8 * time.Second}
+	response, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.TLS == nil || response.Header.Get("X-Rewrite") != "yes" || response.Header.Get("X-Original") != "" {
+		t.Fatalf("unexpected downstream response: %#v", response)
+	}
+	assertHTTPResponse(t, response, 201, `{"from":"rewrite"}`)
+
+	dialer, err := xproxy.SOCKS5("tcp", proxyURL.Host, nil, xproxy.Direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socksTransport := &http.Transport{
+		DialContext:       dialer.(xproxy.ContextDialer).DialContext,
+		TLSClientConfig:   transport.TLSClientConfig.Clone(),
+		DisableKeepAlives: true,
+	}
+	defer socksTransport.CloseIdleConnections()
+	socksClient := &http.Client{Transport: socksTransport, Timeout: 8 * time.Second}
+	response, err = socksClient.Get(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.TLS == nil || response.Header.Get("X-Rewrite") != "yes" {
+		t.Fatalf("unexpected SOCKS5 downstream response: %#v", response)
+	}
+	assertHTTPResponse(t, response, 201, `{"from":"rewrite"}`)
 }
 
 func resetProxyStateForTest() {

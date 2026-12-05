@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import "encoding/json"
 
@@ -37,6 +37,9 @@ func RuntimeManifestJSON() string {
 		"sse_rewrite_limit",
 		"websocket_frame_policy",
 		"websocket_send",
+		"gateway_domain_rules",
+		"published_policy",
+		"captured_body_chunks",
 		"throttle",
 		"dns_override",
 		"upstream_proxy",
@@ -45,7 +48,11 @@ func RuntimeManifestJSON() string {
 		"client_certificate",
 		"routing_inspection",
 		"capture_mode",
+		"capture_mode_state",
 		"http3_mitm",
+		"http3_domain_downgrade",
+		"mobile_tunnel_source",
+		"mobile_http3_source",
 		"process_bypass",
 	}
 	featureVersions := make(map[string]int, len(features))

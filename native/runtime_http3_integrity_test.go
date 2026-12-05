@@ -1,20 +1,25 @@
-package main
+package mitm
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
-	"github.com/quic-go/quic-go/http3"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 type http3TestTransport func(*http.Request) (*http.Response, error)
@@ -35,6 +40,7 @@ func (r *http3FailingReader) Close() error { return nil }
 func TestHTTP3BodyIntegrityAcrossCaptureBoundary(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
 	previous := http3Client
 	t.Cleanup(func() { http3Client = previous })
 	for _, size := range []int{(8 << 20) - 1, 8 << 20, (8 << 20) + 1, 17 << 20} {
@@ -75,6 +81,7 @@ func TestHTTP3BodyIntegrityAcrossCaptureBoundary(t *testing.T) {
 func TestHTTP3RequestReadFailureDoesNotForwardPartialBody(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
 	previous := http3Client
 	t.Cleanup(func() { http3Client = previous })
 	http3Client = &http.Client{Transport: http3TestTransport(func(*http.Request) (*http.Response, error) { t.Fatal("partial request forwarded"); return nil, nil })}
@@ -90,6 +97,7 @@ func TestHTTP3RequestReadFailureDoesNotForwardPartialBody(t *testing.T) {
 func TestHTTP3ResponseReadFailureAbortsStream(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
 	defer func() {
 		if got := recover(); got != http.ErrAbortHandler {
 			t.Fatalf("expected stream abort, got %v", got)
@@ -106,6 +114,7 @@ func TestHTTP3ResponseReadFailureAbortsStream(t *testing.T) {
 func TestHTTP3ResponseFlushesBeforeEOFAndPreservesTrailers(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
 	reader, writer := io.Pipe()
 	response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/grpc"}}, Trailer: http.Header{"Grpc-Status": nil, "Grpc-Message": nil, "X-Trailer": nil}, Body: reader}
 	recorder := httptest.NewRecorder()
@@ -154,6 +163,7 @@ func (r *http3ReadObserver) Close() error { return r.source.Close() }
 func TestHTTP3SSEReconnectPreservesLastEventIDAndConnectionIdentity(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
 	previous := http3Client
 	t.Cleanup(func() { http3Client = previous })
 	for _, lastID := range []string{"", "event-7"} {
@@ -161,13 +171,13 @@ func TestHTTP3SSEReconnectPreservesLastEventIDAndConnectionIdentity(t *testing.T
 			if r.Header.Get("Last-Event-ID") != lastID {
 				t.Fatalf("lost reconnect id: %v", r.Header)
 			}
-			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("id: event-7\ndata: 你好\ndata: world\n\n"))}, nil
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("id: event-7\ndata: \u4f60\u597d\ndata: world\n\n"))}, nil
 		})}
 		request := httptest.NewRequest("GET", "https://example.test/events", nil)
 		request.Header.Set("Last-Event-ID", lastID)
 		recorder := httptest.NewRecorder()
 		handleHTTP3(recorder, request)
-		if recorder.Body.String() != "id: event-7\ndata: 你好\ndata: world\n\n" || !recorder.Flushed {
+		if recorder.Body.String() != "id: event-7\ndata: \u4f60\u597d\ndata: world\n\n" || !recorder.Flushed {
 			t.Fatalf("SSE changed: %q", recorder.Body.String())
 		}
 	}
@@ -181,6 +191,7 @@ func TestHTTP3SSEReconnectPreservesLastEventIDAndConnectionIdentity(t *testing.T
 func TestHTTP3LiveQUICForwardsLargeBodyToControlledTarget(t *testing.T) {
 	resetProxyStateForTest()
 	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
 	previous := http3Client
 	t.Cleanup(func() { http3Client = previous })
 	payload := bytes.Repeat([]byte{0, 255, 65}, 6<<20)
@@ -227,5 +238,60 @@ func TestHTTP3LiveQUICForwardsLargeBodyToControlledTarget(t *testing.T) {
 	}
 	if response.ProtoMajor != 3 || response.Header.Get("Alt-Svc") != `h3=":443"` {
 		t.Fatalf("protocol/Alt-Svc changed: %s %v", response.Proto, response.Header)
+	}
+}
+
+func TestRuntimeGatewayFallsBackFromQUICToTCP(t *testing.T) {
+	for _, fixture := range []struct {
+		protocol string
+		http2    bool
+	}{
+		{protocol: "HTTP/1.1"},
+		{protocol: "HTTP/2.0", http2: true},
+	} {
+		t.Run(fixture.protocol, func(t *testing.T) {
+			origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, r.Proto)
+			}))
+			origin.EnableHTTP2 = fixture.http2
+			origin.StartTLS()
+			defer origin.Close()
+
+			gateway := &runtimeGateway{}
+			if _, err := gateway.start(); err != nil {
+				t.Fatal(err)
+			}
+			defer gateway.stop()
+			roots := x509.NewCertPool()
+			roots.AddCert(origin.Certificate())
+			gateway.httpTransport.TLSClientConfig.RootCAs = roots
+			gateway.httpTransport.DialTLSContext = nil
+			gateway.http3Transport.TLSClientConfig.RootCAs = roots
+			var quicAttempts atomic.Int32
+			gateway.http3Transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
+				quicAttempts.Add(1)
+				options := config.Clone()
+				options.HandshakeIdleTimeout = 150 * time.Millisecond
+				return quic.DialAddrEarly(ctx, address, tlsConfig, options)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, protocol, _, _, err := gateway.roundTrip(request, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil || protocol != fixture.protocol || resolveUpstreamProtocol(string(body), "") != protocol {
+				t.Fatalf("expected %s, got %s with origin protocol %q: %v", fixture.protocol, protocol, body, err)
+			}
+			if got := quicAttempts.Load(); got != 1 {
+				t.Fatalf("expected one real QUIC attempt, got %d", got)
+			}
+		})
 	}
 }

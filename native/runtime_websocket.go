@@ -1,7 +1,8 @@
-package main
+package mitm
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -36,6 +37,8 @@ var (
 
 type WebSocketFrameRule struct {
 	ID          string `json:"id,omitempty"`
+	Host        string `json:"host,omitempty"`
+	compiled    *regexp.Regexp
 	Direction   string `json:"direction,omitempty"`
 	Opcode      *int   `json:"opcode,omitempty"`
 	Pattern     string `json:"pattern,omitempty"`
@@ -45,28 +48,31 @@ type WebSocketFrameRule struct {
 }
 
 type webSocketFrame struct {
-	fin     bool
-	rsv     byte
-	opcode  byte
-	masked  bool
-	maskKey [4]byte
-	payload []byte
+	fin          bool
+	rsv          byte
+	opcode       byte
+	masked       bool
+	maskKey      [4]byte
+	payload      []byte
+	matchedRules []string
 }
 
 type WebSocketFrameData struct {
-	MessageID     int64     `json:"messageId"`
-	RequestID     int64     `json:"requestId"`
-	Timestamp     time.Time `json:"timestamp"`
-	Direction     string    `json:"direction"`
-	Opcode        int       `json:"opcode"`
-	OpcodeName    string    `json:"opcodeName"`
-	Fin           bool      `json:"fin"`
-	Masked        bool      `json:"masked"`
-	Size          int       `json:"size"`
-	PayloadBase64 string    `json:"payloadBase64,omitempty"`
-	Text          string    `json:"text,omitempty"`
-	Dropped       bool      `json:"dropped"`
-	Injected      bool      `json:"injected,omitempty"`
+	policyEventMetadata
+	MatchedRuleIDs []string  `json:"matchedRuleIds,omitempty"`
+	MessageID      int64     `json:"messageId"`
+	RequestID      int64     `json:"requestId"`
+	Timestamp      time.Time `json:"timestamp"`
+	Direction      string    `json:"direction"`
+	Opcode         int       `json:"opcode"`
+	OpcodeName     string    `json:"opcodeName"`
+	Fin            bool      `json:"fin"`
+	Masked         bool      `json:"masked"`
+	Size           int       `json:"size"`
+	PayloadBase64  string    `json:"payloadBase64,omitempty"`
+	Text           string    `json:"text,omitempty"`
+	Dropped        bool      `json:"dropped"`
+	Injected       bool      `json:"injected,omitempty"`
 }
 
 type webSocketFramePolicyState struct {
@@ -77,6 +83,7 @@ type webSocketFramePolicyState struct {
 
 type webSocketConnectionHandle struct {
 	requestID       int64
+	ctx             context.Context
 	host            string
 	clientWriter    net.Conn
 	upstreamWriter  net.Conn
@@ -85,23 +92,46 @@ type webSocketConnectionHandle struct {
 }
 
 func SetWebSocketFrameRules(rulesJSON string) error {
-	if strings.TrimSpace(rulesJSON) == "" {
-		webSocketFrameRulesMu.Lock()
-		webSocketFrameRules = nil
-		webSocketFrameRulesMu.Unlock()
-		return nil
-	}
-
-	var rules []WebSocketFrameRule
-	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
+	rules, err := compileWebSocketFrameRules(rulesJSON)
+	if err != nil {
 		return err
 	}
-
 	webSocketFrameRulesMu.Lock()
 	webSocketFrameRules = rules
 	webSocketFrameRulesMu.Unlock()
 	log.Printf("[PROXY] loaded %d WebSocket frame rule(s)", len(rules))
 	return nil
+}
+
+func compileWebSocketFrameRules(rulesJSON string) ([]WebSocketFrameRule, error) {
+	if strings.TrimSpace(rulesJSON) == "" {
+		return nil, nil
+	}
+	var rules []WebSocketFrameRule
+	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
+		return nil, err
+	}
+
+	if len(rules) > 32 {
+		return nil, fmt.Errorf("at most 32 WebSocket frame rules are supported")
+	}
+	for index := range rules {
+		rule := &rules[index]
+		if len(rule.Pattern) > 4096 || len(rule.Replacement) > 16384 {
+			return nil, fmt.Errorf("WebSocket frame rule %d exceeds the pattern or replacement limit", index+1)
+		}
+		if rule.UseRegex {
+			compiled, err := regexp.Compile(rule.Pattern)
+			if err != nil {
+				return nil, fmt.Errorf("WebSocket frame rule %d: %w", index+1, err)
+			}
+			if compiled.NumSubexp() > 32 {
+				return nil, fmt.Errorf("WebSocket frame rule %d exceeds the capture group limit", index+1)
+			}
+			rule.compiled = compiled
+		}
+	}
+	return rules, nil
 }
 
 func (g *runtimeGateway) serveWebSocketUpgrade(
@@ -112,12 +142,42 @@ func (g *runtimeGateway) serveWebSocketUpgrade(
 	scheme string,
 ) error {
 	connectionHost := targetAddress
+	startedAt := time.Now()
+	consumer := runtimeEventConsumerFromContext(req.Context())
+	req = req.WithContext(withRuntimeEventConsumer(req.Context(), consumer))
 	trace := newTrafficPolicyTrace()
 	if err := applyRequestThrottleWithContext(req.Context(), estimateWebSocketHandshakeSize(req), trace, connectionHost); err != nil {
 		return err
 	}
 
 	upstreamReq := buildWebSocketUpstreamRequest(req, targetAddress, scheme)
+	originalURL := *upstreamReq.URL
+	requestID := requestIDFromHeader(req.Header.Get(forcesniffRequestIDHeader))
+	program := policyFromContext(req.Context())
+	var policyInput policyRequestSnapshot
+	directPolicyCapture := requestID == 0 && program != nil
+	if directPolicyCapture {
+		requestID = nextNativeEventID()
+		data := webSocketHandshakeRequest(conn, requestID, startedAt, upstreamReq)
+		policyInput = requestPolicyView(data, nil)
+		rule := gatewayRuleWithPolicy(req.Context(), originalURL.Host)
+		action := Action{Type: "drop"}
+		if rule.Action != "block" {
+			action = evaluatePublishedRequest(req.Context(), program, data, policyInput, rule)
+		}
+		switch action.Type {
+		case "drop", "mock":
+			if action.Type == "drop" {
+				action = Action{Type: "mock", StatusCode: http.StatusForbidden, Body: "Request dropped by ForceSniff"}
+			}
+			mock := buildMockResponseWithContext(req.Context(), action)
+			response := &http.Response{StatusCode: mock.StatusCode, Header: mock.Header,
+				Body: io.NopCloser(bytes.NewReader(mock.Body)), ContentLength: int64(len(mock.Body))}
+			return writeGatewayResponse(bufio.NewWriter(conn), response)
+		case "modify":
+			applyModifyActionToRequest(rawHTTPRequestAdapter{req: upstreamReq}, action)
+		}
+	}
 	upstreamReq = applyReverseProxyRule(upstreamReq)
 	targetAddress = targetAddressFromRequest(upstreamReq)
 	targetScheme := upstreamReq.URL.Scheme
@@ -171,7 +231,34 @@ func (g *runtimeGateway) serveWebSocketUpgrade(
 		_ = upstreamConn.Close()
 		return nil
 	}
-	requestID := requestIDFromHeader(req.Header.Get(forcesniffRequestIDHeader))
+	legacyCapture := requestID == 0 && consumer.available()
+	if legacyCapture {
+		requestID = nextNativeEventID()
+		data := webSocketHandshakeRequest(conn, requestID, startedAt, upstreamReq)
+		data.URL, data.Host, data.Path, data.Query = originalURL.String(), originalURL.Host, originalURL.Path, originalURL.RawQuery
+		emitNativePolicyEventForConsumer(consumer, requestID, "request_observe", data)
+	}
+	if legacyCapture || directPolicyCapture {
+		header := response.Header.Clone()
+		for _, name := range []string{forcesniffUpstreamProtocolHeader, forcesniffUpstreamTLSInfoHeader, forcesniffTrafficPolicyHeader} {
+			header.Del(name)
+		}
+		finishedAt := time.Now()
+		responseData := ResponseData{
+			RequestID: requestID, StatusCode: response.StatusCode,
+			HeaderEntries: headersToEntries(header), ProtocolVersion: response.Proto,
+			IsWebSocket: true, Timestamp: finishedAt,
+			Duration: finishedAt.Sub(startedAt).Milliseconds(),
+		}
+		if tlsState != nil {
+			responseData.TLSInfo = extractTLSInfo(tlsState)
+		}
+		if directPolicyCapture {
+			view := responsePolicyView(policyInput, responseData, nil, false)
+			responseData.policyEventMetadata = program.decide(view, "response", false, false).event
+		}
+		emitNativePolicyEventForConsumer(consumer, requestID, "response_observe", responseData)
+	}
 
 	clientReadConn := &bufferedConn{
 		Conn:   conn,
@@ -182,7 +269,18 @@ func (g *runtimeGateway) serveWebSocketUpgrade(
 		reader: upstreamReader,
 	}
 
-	return proxyWebSocketFrames(requestID, clientReadConn, conn, upstreamReadConn, upstreamConn, connectionHost)
+	return proxyWebSocketFrames(requestID, clientReadConn, conn, upstreamReadConn, upstreamConn, connectionHost, req.Context())
+}
+
+func webSocketHandshakeRequest(conn net.Conn, id int64, started time.Time, request *http.Request) RequestData {
+	address, port := resolveClientAddress(conn)
+	target := request.URL
+	return RequestData{
+		ID: id, Method: request.Method, URL: target.String(), Host: target.Host, Path: target.Path,
+		Query: target.RawQuery, Protocol: target.Scheme, ProtocolVersion: request.Proto,
+		HeaderEntries: headersToEntries(request.Header), IsWebSocket: true,
+		Timestamp: started, ClientAddress: address, ClientPort: port,
+	}
 }
 
 func proxyWebSocketFrames(
@@ -192,12 +290,14 @@ func proxyWebSocketFrames(
 	upstreamReader net.Conn,
 	upstreamWriter net.Conn,
 	host string,
+	parent context.Context,
 ) error {
 	errChan := make(chan error, 2)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(withRuntimeEventConsumer(parent, runtimeEventConsumerFromContext(parent)))
 	defer cancel()
 	handle := &webSocketConnectionHandle{
 		requestID:      requestID,
+		ctx:            ctx,
 		host:           host,
 		clientWriter:   clientWriter,
 		upstreamWriter: upstreamWriter,
@@ -267,17 +367,17 @@ func forwardWebSocketFrames(
 			log.Printf("[PROXY] closing WebSocket proxy for %s: %v", direction, err)
 			return err
 		}
-		dropFrame, applyErr := applyWebSocketFrameRules(direction, &frame)
+		dropFrame, applyErr := applyWebSocketFrameRulesWithContext(ctx, host, direction, &frame)
 		if applyErr != nil {
 			return applyErr
 		}
 		if dropFrame {
-			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false)
+			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false, ctx)
 			continue
 		}
 		if err := applyWebSocketThrottleWithContext(ctx, direction, len(frame.payload), host); err != nil {
 			if errors.Is(err, errThrottlePacketLoss) {
-				emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false)
+				emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false, ctx)
 				continue
 			}
 			return err
@@ -291,6 +391,7 @@ func forwardWebSocketFrames(
 			false,
 			false,
 			isWebSocketDataOpcode(frame.opcode),
+			ctx,
 		)
 		switch action.Type {
 		case "drop":
@@ -303,18 +404,20 @@ func forwardWebSocketFrames(
 				}
 				continue
 			}
-			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false)
+			if policyFromContext(ctx) == nil {
+				emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, false, false, ctx)
+			}
 			continue
 		case "modify":
 			if !isWebSocketDataOpcode(frame.opcode) {
 				break
 			}
 			modifiedPayload := resolveActionBody(action)
-			if len(modifiedPayload) > maxWebSocketFramePayloadBytes {
+			if len(modifiedPayload) > webSocketFrameLimit() {
 				return fmt.Errorf(
 					"modified WebSocket frame payload %d exceeds %d bytes",
 					len(modifiedPayload),
-					maxWebSocketFramePayloadBytes,
+					webSocketFrameLimit(),
 				)
 			}
 			frame.payload = modifiedPayload
@@ -343,11 +446,11 @@ func SendWebSocketMessage(requestID int64, direction string, opcode int, payload
 		log.Printf("[PROXY] failed to decode WebSocket console payload: %v", err)
 		return false
 	}
-	if len(payload) > maxWebSocketFramePayloadBytes {
+	if len(payload) > webSocketFrameLimit() {
 		log.Printf(
 			"[PROXY] rejected WebSocket console payload %d bytes above %d byte limit",
 			len(payload),
-			maxWebSocketFramePayloadBytes,
+			webSocketFrameLimit(),
 		)
 		return false
 	}
@@ -373,7 +476,7 @@ func SendWebSocketMessage(requestID int64, direction string, opcode int, payload
 
 	if err := applyWebSocketThrottle(direction, len(frame.payload), handle.host); err != nil {
 		if errors.Is(err, errThrottlePacketLoss) {
-			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, true, false)
+			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, true, false, handle.ctx)
 			return true
 		}
 		log.Printf("[PROXY] failed to apply WebSocket console throttle: %v", err)
@@ -393,25 +496,38 @@ func SendWebSocketMessage(requestID int64, direction string, opcode int, payload
 		}
 	}
 
-	emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, false, true, false)
+	emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, false, true, false, handle.ctx)
 	return true
 }
 
-func applyWebSocketFrameRules(direction string, frame *webSocketFrame) (bool, error) {
-	if frame == nil || !isWebSocketDataOpcode(frame.opcode) {
+func applyWebSocketFrameRules(host, direction string, frame *webSocketFrame) (bool, error) {
+	return applyWebSocketFrameRulesWithContext(nil, host, direction, frame)
+}
+
+func applyWebSocketFrameRulesWithContext(ctx context.Context, host, direction string, frame *webSocketFrame) (bool, error) {
+	if frame == nil || !frame.fin || frame.rsv != 0 || !isWebSocketDataOpcode(frame.opcode) {
 		return false, nil
 	}
 
-	webSocketFrameRulesMu.RLock()
-	rules := append([]WebSocketFrameRule(nil), webSocketFrameRules...)
-	webSocketFrameRulesMu.RUnlock()
+	var rules []WebSocketFrameRule
+	if program := policyFromContext(ctx); program != nil {
+		rules = program.network.websocket
+	} else {
+		webSocketFrameRulesMu.RLock()
+		rules = append([]WebSocketFrameRule(nil), webSocketFrameRules...)
+		webSocketFrameRulesMu.RUnlock()
+	}
 
 	if len(rules) == 0 {
 		return false, nil
 	}
 
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
 	for _, rule := range rules {
-		if !matchesWebSocketDirection(rule.Direction, direction) {
+		if (rule.Host != "" && !strings.EqualFold(rule.Host, host)) ||
+			!matchesWebSocketDirection(rule.Direction, direction) {
 			continue
 		}
 		if rule.Opcode != nil && byte(*rule.Opcode) != frame.opcode {
@@ -426,9 +542,16 @@ func applyWebSocketFrameRules(direction string, frame *webSocketFrame) (bool, er
 		if !matched {
 			continue
 		}
+		if rule.ID != "" {
+			frame.matchedRules = append(frame.matchedRules, rule.ID)
+		}
 		if rule.Drop {
 			log.Printf("[PROXY] dropped WebSocket frame by rule %s (%s)", rule.ID, direction)
 			return true, nil
+		}
+		if len(rewritten) > webSocketFrameLimit() {
+			log.Printf("[PROXY] skipped oversized WebSocket frame rewrite for rule %s", rule.ID)
+			continue
 		}
 		if rewritten != payloadText {
 			frame.payload = []byte(rewritten)
@@ -446,11 +569,11 @@ func (s *webSocketFramePolicyState) validateAndRecordFrame(direction string, fra
 	if err := s.validateFragmentSequence(frame); err != nil {
 		return err
 	}
-	if len(frame.payload) > maxWebSocketFramePayloadBytes {
+	if len(frame.payload) > webSocketFrameLimit() {
 		return fmt.Errorf(
 			"WebSocket frame payload %d exceeds %d bytes",
 			len(frame.payload),
-			maxWebSocketFramePayloadBytes,
+			webSocketFrameLimit(),
 		)
 	}
 	s.frameCount++
@@ -528,15 +651,33 @@ func evaluateWebSocketRule(rule WebSocketFrameRule, payload string) (bool, strin
 	}
 
 	if rule.UseRegex {
-		compiled, err := regexp.Compile(rule.Pattern)
-		if err != nil {
-			return false, "", fmt.Errorf("invalid WebSocket frame regex %q: %w", rule.Pattern, err)
+		compiled := rule.compiled
+		if compiled == nil {
+			var err error
+			compiled, err = regexp.Compile(rule.Pattern)
+			if err != nil {
+				return false, "", fmt.Errorf("invalid WebSocket frame regex %q: %w", rule.Pattern, err)
+			}
 		}
 		if !compiled.MatchString(payload) {
 			return false, payload, nil
 		}
 		if rule.Drop {
 			return true, payload, nil
+		}
+		const maxMatches = 4096
+		matches := compiled.FindAllStringSubmatchIndex(payload, maxMatches+1)
+		if len(matches) > maxMatches {
+			return true, payload, nil
+		}
+		size := len(payload)
+		expansions := strings.Count(rule.Replacement, "$")
+		for _, match := range matches {
+			longestGroup := match[1] - match[0]
+			size += len(rule.Replacement) + expansions*longestGroup - longestGroup
+			if size > webSocketFrameLimit() {
+				return true, payload, nil
+			}
 		}
 		return true, compiled.ReplaceAllString(payload, rule.Replacement), nil
 	}
@@ -545,6 +686,10 @@ func evaluateWebSocketRule(rule WebSocketFrameRule, payload string) (bool, strin
 		return false, payload, nil
 	}
 	if rule.Drop {
+		return true, payload, nil
+	}
+	growth := len(rule.Replacement) - len(rule.Pattern)
+	if growth > 0 && len(payload)+growth*strings.Count(payload, rule.Pattern) > webSocketFrameLimit() {
 		return true, payload, nil
 	}
 	return true, strings.ReplaceAll(payload, rule.Pattern, rule.Replacement), nil
@@ -599,27 +744,45 @@ func emitWebSocketFrame(
 	dropped bool,
 	injected bool,
 	allowInterception bool,
+	contexts ...context.Context,
 ) Action {
-	if requestID == 0 || !hasDartCallback() {
+	ctx := streamingContext(contexts)
+	consumer := runtimeEventConsumerFromContext(ctx)
+	if requestID == 0 || !consumer.available() {
 		return Action{Type: "continue"}
 	}
 
 	data := WebSocketFrameData{
-		MessageID:     messageID,
-		RequestID:     requestID,
-		Timestamp:     time.Now(),
-		Direction:     direction,
-		Opcode:        int(frame.opcode),
-		OpcodeName:    webSocketOpcodeName(frame.opcode),
-		Fin:           frame.fin,
-		Masked:        frame.masked,
-		Size:          len(frame.payload),
-		PayloadBase64: base64.StdEncoding.EncodeToString(frame.payload),
-		Dropped:       dropped,
-		Injected:      injected,
+		MessageID:      messageID,
+		RequestID:      requestID,
+		Timestamp:      time.Now(),
+		Direction:      direction,
+		Opcode:         int(frame.opcode),
+		OpcodeName:     webSocketOpcodeName(frame.opcode),
+		Fin:            frame.fin,
+		Masked:         frame.masked,
+		Size:           len(frame.payload),
+		PayloadBase64:  base64.StdEncoding.EncodeToString(frame.payload),
+		Dropped:        dropped,
+		Injected:       injected,
+		MatchedRuleIDs: frame.matchedRules,
 	}
 	if utf8.Valid(frame.payload) {
 		data.Text = string(frame.payload)
+	}
+
+	if program := policyFromContext(ctx); program != nil {
+		data.PolicyRevision = program.Revision
+		hold, ruleID := program.config.StreamBreakpoints.match(requestID, "websocket_frame", direction, streamPolicyPreview(data.Text, data.PayloadBase64), program.evaluate)
+		if hold && allowInterception && !dropped {
+			ctx = withRuntimeEventConsumer(ctx, consumer)
+			return program.hold(ctx, messageID, "websocket_frame", ruleID, func(pending *breakpointEvent) bool {
+				data.Breakpoint = pending
+				return emitNativePolicyEventForConsumer(consumer, messageID, "websocket_frame", data)
+			})
+		}
+		emitNativePolicyEventForConsumer(consumer, messageID, "websocket_frame", data)
+		return Action{Type: "continue"}
 	}
 
 	jsonBytes, err := json.Marshal(data)
@@ -628,17 +791,19 @@ func emitWebSocketFrame(
 		return Action{Type: "continue"}
 	}
 	if !allowInterception || !isRequestInterceptionEnabled() || dropped {
-		dispatchDartCallback(messageID, "websocket_frame", string(jsonBytes))
+		consumer.dispatch(messageID, "websocket_frame", string(jsonBytes))
 		return Action{Type: "continue"}
 	}
 
 	ch := make(chan Action, 1)
-	pendingRequests.Store(messageID, ch)
-	if !dispatchDartCallback(messageID, "websocket_frame", string(jsonBytes)) {
+	if !consumer.registerPendingAction(messageID, ch) {
+		return Action{Type: "continue"}
+	}
+	if !consumer.dispatch(messageID, "websocket_frame", string(jsonBytes)) {
 		pendingRequests.Delete(messageID)
 		return Action{Type: "continue"}
 	}
-	return waitForPendingAction(messageID, ch, "WebSocket frame")
+	return waitForPendingActionWithContext(withRuntimeEventConsumer(ctx, consumer), messageID, ch, "WebSocket frame", pendingActionTimeout)
 }
 
 func webSocketOpcodeName(opcode byte) string {
@@ -667,7 +832,7 @@ func dialWebSocketTarget(
 	trace *TrafficPolicyTrace,
 ) (net.Conn, *tls.ConnectionState, error) {
 	if usesDirectConnectDial() {
-		trafficPolicyEngine.ResolveDialAddress(targetAddress, trace)
+		engineForContext(req.Context()).ResolveDialAddress(targetAddress, trace)
 	}
 	baseConn, err := dialConnectTarget(req.Context(), targetAddress)
 	if err != nil {
@@ -678,7 +843,7 @@ func dialWebSocketTarget(
 		return baseConn, nil, nil
 	}
 
-	clientCertificate, err := resolveClientCertificate(serverNameForAddress(targetAddress))
+	clientCertificate, err := resolvePublishedClientCertificate(req.Context(), serverNameForAddress(targetAddress))
 	if err != nil {
 		_ = baseConn.Close()
 		return nil, nil, err
@@ -780,11 +945,11 @@ func readWebSocketFrame(reader io.Reader) (webSocketFrame, error) {
 	if err := validateWebSocketFrameHeader(frame, payloadLength); err != nil {
 		return webSocketFrame{}, err
 	}
-	if payloadLength > maxWebSocketFramePayloadBytes {
+	if payloadLength > uint64(webSocketFrameLimit()) {
 		return webSocketFrame{}, fmt.Errorf(
 			"WebSocket frame payload %d exceeds %d bytes",
 			payloadLength,
-			maxWebSocketFramePayloadBytes,
+			webSocketFrameLimit(),
 		)
 	}
 

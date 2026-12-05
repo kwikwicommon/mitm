@@ -1,4 +1,4 @@
-package main
+package mitm
 
 import (
 	"context"
@@ -9,7 +9,16 @@ import (
 // Validate the connected address so DNS aliases and DNS rebinding cannot bypass
 // the guard. No HTTP, TLS, or SOCKS handshake bytes are sent to our listener.
 func (g *runtimeGateway) dialGuardedTCP(ctx context.Context, network, address string) (net.Conn, error) {
-	conn, err := gatewayDialer().DialContext(ctx, network, address)
+	g.mu.Lock()
+	dial := g.outboundDial
+	g.mu.Unlock()
+	if dial == nil {
+		if deviceCaptureRuntime() {
+			return nil, fmt.Errorf("the protected device gateway is unavailable")
+		}
+		dial = gatewayDialer().DialContext
+	}
+	conn, err := dial(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
