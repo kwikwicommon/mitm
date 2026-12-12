@@ -295,3 +295,58 @@ func TestRuntimeGatewayFallsBackFromQUICToTCP(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTP3UnknownUploadForwardsBeforeEOFWithoutReplay(t *testing.T) {
+	resetProxyStateForTest()
+	t.Cleanup(resetProxyStateForTest)
+	recordObservedTrafficForTest()
+	previous := http3Client
+	t.Cleanup(func() { http3Client = previous })
+	first := make(chan struct{})
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	http3Client = &http.Client{Transport: http3TestTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		got := make([]byte, 5)
+		if _, err := io.ReadFull(r.Body, got); err != nil || string(got) != "first" || r.GetBody != nil || r.ContentLength != -1 {
+			return nil, errors.New("upload prefix or replay policy changed")
+		}
+		close(first)
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: 201, Header: http.Header{}, Body: http.NoBody}, nil
+	})}
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleHTTP3(recorder, httptest.NewRequest("POST", "https://fixture.test/stream", reader))
+	}()
+	go func() { _, _ = io.WriteString(writer, "first") }()
+	select {
+	case <-first:
+	case <-time.After(2 * time.Second):
+		_ = writer.Close()
+		<-done
+		t.Fatal("HTTP/3 upload waited for EOF")
+	}
+	_ = writer.Close()
+	<-done
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+	if recorder.Code != 201 || len(requestCache) != 2 || !requestCache[0].RequestStreaming ||
+		requestCache[1].RequestStreaming || requestCache[0].ID != requestCache[1].ID ||
+		requestCache[1].BodySize != 5 || requestCache[1].BodyTruncated {
+		t.Fatalf("incomplete HTTP/3 request event pair, status=%d count=%d", recorder.Code, len(requestCache))
+	}
+}
+
+func TestHTTP3IngressLimitsAndReplayPolicy(t *testing.T) {
+	config := inboundQUICConfig()
+	if config.Allow0RTT || config.HandshakeIdleTimeout <= 0 || config.MaxIdleTimeout <= 0 ||
+		config.MaxIncomingStreams <= 0 || config.MaxIdleTimeout > 90*time.Second {
+		t.Fatal("inbound QUIC must reject early data and bound idle streams")
+	}
+}

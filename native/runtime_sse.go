@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -76,7 +75,7 @@ func SetSSERewriteRules(rulesJSON string) error {
 	sseRewriteRulesMu.Lock()
 	sseRewriteRules = rules
 	sseRewriteRulesMu.Unlock()
-	log.Printf("[PROXY] loaded %d SSE rewrite rule(s)", len(rules))
+	debugProxy("[PROXY] loaded %d SSE rewrite rule(s)", len(rules))
 	return nil
 }
 
@@ -147,7 +146,7 @@ func newStreamingSSEBody(source io.ReadCloser, requestID int64, rules []SSERewri
 	parent := streamingContext(contexts)
 	ctx, cancel := context.WithCancel(withRuntimeEventConsumer(parent, runtimeEventConsumerFromContext(parent)))
 	reader, writer := io.Pipe()
-	go func() {
+	safeGo("sse-stream", func() {
 		defer cancel()
 		err := streamSSEBody(ctx, source, writer, requestID, rules)
 		if err != nil {
@@ -155,7 +154,7 @@ func newStreamingSSEBody(source io.ReadCloser, requestID int64, rules []SSERewri
 			return
 		}
 		_ = writer.Close()
-	}()
+	}, func() { _ = writer.CloseWithError(io.ErrUnexpectedEOF) })
 	return &streamingSSEBody{PipeReader: reader, source: source, cancel: cancel}
 }
 
@@ -281,7 +280,7 @@ func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewrit
 			rewrittenEvent.matchedRules = nextEvent.matchedRules
 		}
 		if rule.Drop {
-			log.Printf("[PROXY] dropped SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
+			debugProxy("[PROXY] dropped SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
 			dropped = true
 			changed = true
 			break
@@ -289,7 +288,7 @@ func processStreamingSSEEvent(requestID int64, event sseEvent, rules []SSERewrit
 		if sseEventFieldsChanged(rewrittenEvent, nextEvent) {
 			rewrittenEvent = nextEvent
 			changed = true
-			log.Printf("[PROXY] rewrote SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
+			debugProxy("[PROXY] rewrote SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
 		}
 	}
 
@@ -367,7 +366,7 @@ func emitSSEEvent(messageID int64, requestID int64, event sseEvent, dropped bool
 	}
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
-		log.Printf("[PROXY] failed to encode SSE event: %v", err)
+		debugProxy("[PROXY] failed to encode SSE event: %v", err)
 		return Action{Type: "continue"}
 	}
 	if !allowInterception || !isRequestInterceptionEnabled() || dropped {
@@ -388,11 +387,11 @@ func emitSSEEvent(messageID int64, requestID int64, event sseEvent, dropped bool
 
 func canRewriteSSEBody(resp *http.Response) bool {
 	if resp.ContentLength < 0 {
-		log.Printf("[PROXY] skipped SSE rewrite for unbounded stream")
+		debugProxy("[PROXY] skipped SSE rewrite for unbounded stream")
 		return false
 	}
 	if resp.ContentLength > int64(sseBodyLimit()) {
-		log.Printf(
+		debugProxy(
 			"[PROXY] skipped SSE rewrite because body size %d exceeds %d bytes",
 			resp.ContentLength,
 			sseBodyLimit(),
@@ -437,7 +436,7 @@ func applySSERulesToPayload(payload []byte, rules []SSERewriteRule) ([]byte, boo
 				continue
 			}
 			if rule.Drop {
-				log.Printf("[PROXY] dropped SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
+				debugProxy("[PROXY] dropped SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
 				dropEvent = true
 				changed = true
 				break
@@ -445,7 +444,7 @@ func applySSERulesToPayload(payload []byte, rules []SSERewriteRule) ([]byte, boo
 			if sseEventFieldsChanged(rewrittenEvent, nextEvent) {
 				rewrittenEvent = nextEvent
 				changed = true
-				log.Printf("[PROXY] rewrote SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
+				debugProxy("[PROXY] rewrote SSE event by rule %s (%s)", rule.ID, rewrittenEvent.event)
 			}
 		}
 		if dropEvent {

@@ -52,14 +52,14 @@ func StartInProcessProxy(options InProcessProxyOptions) (*InProcessProxy, error)
 	consumer := captureRuntimeEventConsumer()
 	entry := newMemoryIngress("forcesniff-ingress")
 	gateway := newMemoryIngress("forcesniff-gateway")
-	if _, err := runtimeProxyGateway.startWithListener(gateway, options.DialContext, options.InterceptTLS); err != nil {
+	if _, err := runtimeProxyGateway.startWithListener(gateway, options.DialContext, false); err != nil {
 		_ = entry.Close()
 		_ = gateway.Close()
 		inProcessCapture.Store(false)
 		return nil, err
 	}
 	instance := &InProcessProxy{entry: entry, gateway: gateway, consumer: consumer, options: options}
-	p, err := proxy.NewProxy(&proxy.Options{
+	opts := &proxy.Options{
 		Addr:              "forcesniff-ingress",
 		StreamLargeBodies: mobileBodyPreviewBytes,
 		SslInsecure:       true,
@@ -81,7 +81,9 @@ func StartInProcessProxy(options InProcessProxyOptions) (*InProcessProxy, error)
 		IdleTimeout:        30 * time.Second,
 		MaxHeaderBytes:     32 << 10,
 		MaxHTTP2Streams:    8,
-	})
+	}
+	runtimeProxyGateway.bindIngress(opts, consumer)
+	p, err := proxy.NewProxy(opts)
 	if err != nil {
 		_ = entry.Close()
 		_ = gateway.Close()
@@ -97,7 +99,7 @@ func StartInProcessProxy(options InProcessProxyOptions) (*InProcessProxy, error)
 		eventContext: withRuntimeEventConsumer(context.Background(), consumer),
 	})
 	instance.proxy = p
-	go func() { _ = p.Serve(entry) }()
+	safeGo("mobile-proxy", func() { _ = p.Serve(entry) }, func() { _ = p.Close() })
 	return instance, nil
 }
 
@@ -126,7 +128,7 @@ func (p *InProcessProxy) ServeQUIC(packet net.PacketConn) error {
 		Handler:        bindHTTP3Handler(p.consumer),
 	}
 	p.http3 = server
-	go func() { _ = server.Serve(packet) }()
+	safeGo("mobile-quic", func() { _ = server.Serve(packet) }, func() { _ = packet.Close() })
 	return nil
 }
 
@@ -151,6 +153,7 @@ func (p *InProcessProxy) Close() {
 
 type memoryIngress struct {
 	address  memoryAddress
+	capacity int
 	mu       sync.Mutex
 	done     chan struct{}
 	incoming chan *memoryIngressConn
@@ -159,10 +162,15 @@ type memoryIngress struct {
 }
 
 func newMemoryIngress(name string) *memoryIngress {
+	return newBoundedIngress(name, 8, 64)
+}
+
+func newBoundedIngress(name string, backlog, capacity int) *memoryIngress {
 	return &memoryIngress{
+		capacity: capacity,
 		address:  memoryAddress(name),
 		done:     make(chan struct{}),
-		incoming: make(chan *memoryIngressConn, 8),
+		incoming: make(chan *memoryIngressConn, backlog),
 		active:   make(map[*memoryIngressConn]struct{}),
 	}
 }
@@ -176,7 +184,7 @@ func (listener *memoryIngress) dial(ctx context.Context) (net.Conn, error) {
 	if listener.closed {
 		return nil, net.ErrClosed
 	}
-	if len(listener.incoming) == cap(listener.incoming) || len(listener.active) >= 64 {
+	if len(listener.incoming) == cap(listener.incoming) || len(listener.active) >= listener.capacity {
 		return nil, errors.New("in-process ingress is at capacity")
 	}
 	client, server := net.Pipe()

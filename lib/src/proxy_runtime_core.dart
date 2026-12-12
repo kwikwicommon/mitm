@@ -8,7 +8,7 @@ import 'proxy_runtime_transport.dart';
 import 'runtime_library_resolver.dart';
 import 'runtime_models.dart';
 
-typedef _ProxyEventCallback = void Function(
+typedef _ProxyEventCallback = FutureOr<void> Function(
   int id,
   String type,
   Map<String, dynamic> payload,
@@ -30,6 +30,9 @@ class ProxyRuntimeCore {
   ProxyPluginAvailability? _availability;
   Map<String, int> _cursors = const {};
   Timer? _pollTimer;
+
+  bool get hasEventLanes =>
+      _pollTimer?.isActive == true && _laneLimits.keys.every(_cursors.containsKey);
 
   void installRuntime(ProxyRuntimeTransport transport) {
     if (identical(_transport, transport)) return;
@@ -209,6 +212,7 @@ class ProxyRuntimeCore {
           reportedDrops[key.$1] = batch.dropped;
           logger.w('Native proxy lane ${key.$1} dropped $newDrops events.');
         }
+        final receipts = <Future<void>>[];
         for (final event in batch.events) {
           if (!identical(_cursors, cursors)) return;
           final id = event['id'];
@@ -219,11 +223,19 @@ class ProxyRuntimeCore {
               payload is! Map<String, dynamic>) {
             continue;
           }
-          try {
-            callback(id, type, payload);
-          } catch (error) {
-            logger.w('Proxy event handler failed: $error');
+          final receipt = Future<void>.sync(() => callback(id, type, payload));
+          if (batch.commit != null) {
+            receipts.add(receipt);
+          } else {
+            unawaited(receipt.catchError((Object error) {
+              logger.w('Proxy event handler failed: ${error.runtimeType}');
+            }));
           }
+        }
+        if (batch.commit case final commit?) {
+          await Future.wait(receipts);
+          if (!identical(_cursors, cursors)) return;
+          await commit();
         }
         if (!batch.hasMore || index + 1 == maxBatches) break;
         // Let control and breakpoint timers run between bounded capture polls.
@@ -231,7 +243,7 @@ class ProxyRuntimeCore {
       }
     } catch (error) {
       if (identical(_cursors, cursors)) {
-        logger.w('Native proxy lane ${key.$1} read failed: $error');
+        logger.w('Native proxy lane ${key.$1} read failed: ${error.runtimeType}');
         cursors.remove(key.$1);
         _closeCursors(host, {key.$1: key.$2});
         if (cursors.isEmpty) {

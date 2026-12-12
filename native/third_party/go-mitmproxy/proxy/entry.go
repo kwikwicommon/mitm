@@ -2,11 +2,13 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/lqqyt2423/go-mitmproxy/internal/helper"
 	log "github.com/sirupsen/logrus"
@@ -43,6 +45,7 @@ type wrapClientConn struct {
 	proxy     *Proxy
 	connCtx   *ConnContext
 	firstRead bool
+	firstTunnelRead bool
 
 	closeMu   sync.Mutex
 	closed    bool
@@ -78,13 +81,19 @@ func (c *wrapClientConn) Read(data []byte) (int, error) {
 					serve = options.ServeLocalTLS
 				}
 				if serve != nil {
+					_ = c.Conn.SetReadDeadline(time.Time{})
 					serve(&prefixedClientConn{Conn: c.Conn, reader: c.r})
 					return 0, io.EOF
 				}
 			}
 		}
 	}
-	return c.r.Read(data)
+	n, err := c.r.Read(data)
+	if c.firstTunnelRead && n > 0 {
+		c.firstTunnelRead = false
+		_ = c.SetReadDeadline(time.Time{})
+	}
+	return n, err
 }
 
 type prefixedClientConn struct {
@@ -254,8 +263,12 @@ func (e *entry) ServeHTTP(res http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// http proxy
-	proxy.attacker.initHttpDialFn(req)
+	if proxy.attacker.handleUpgrade(res, req) {
+		return
+	}
+	if proxy.Opts.RoundTrip == nil {
+		proxy.attacker.initHttpDialFn(req)
+	}
 	proxy.attacker.attack(res, req)
 }
 
@@ -285,7 +298,7 @@ func (e *entry) handleConnect(res http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if f.ConnContext.ClientConn.UpstreamCert {
+	if proxy.Opts.RoundTrip == nil && f.ConnContext.ClientConn.UpstreamCert {
 		e.httpsDialFirstAttack(res, req, f)
 		return
 	}
@@ -295,10 +308,20 @@ func (e *entry) handleConnect(res http.ResponseWriter, req *http.Request) {
 }
 
 func (e *entry) establishConnection(res http.ResponseWriter, f *Flow) (net.Conn, error) {
-	cconn, _, err := res.(http.Hijacker).Hijack()
+	cconn, rw, err := res.(http.Hijacker).Hijack()
 	if err != nil {
 		res.WriteHeader(502)
 		return nil, err
+	}
+	// Preserve any pipelined ClientHello bytes read by net/http.
+	if buffered := rw.Reader.Buffered(); buffered > 0 {
+		prefix := make([]byte, buffered)
+		if _, err = io.ReadFull(rw.Reader, prefix); err != nil {
+			_ = cconn.Close()
+			return nil, err
+		}
+		client := cconn.(*wrapClientConn)
+		client.r = bufio.NewReader(io.MultiReader(bytes.NewReader(prefix), client.r))
 	}
 	_, err = io.WriteString(cconn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	if err != nil {
@@ -340,7 +363,10 @@ func (e *entry) directTransfer(res http.ResponseWriter, req *http.Request, f *Fl
 		return
 	}
 	defer cconn.Close()
-
+	if timeout := proxy.Opts.ConnectTimeout; timeout > 0 {
+		cconn.(*wrapClientConn).firstTunnelRead = true
+		_ = cconn.SetReadDeadline(time.Now().Add(timeout))
+	}
 	transfer(log, conn, cconn)
 }
 
@@ -365,6 +391,9 @@ func (e *entry) httpsDialFirstAttack(res http.ResponseWriter, req *http.Request,
 		return
 	}
 
+	if timeout := proxy.Opts.ConnectTimeout; timeout > 0 {
+		_ = cconn.SetReadDeadline(time.Now().Add(timeout))
+	}
 	peek, err := cconn.(*wrapClientConn).Peek(3)
 	if err != nil {
 		cconn.Close()
@@ -373,6 +402,7 @@ func (e *entry) httpsDialFirstAttack(res http.ResponseWriter, req *http.Request,
 		return
 	}
 	if !helper.IsTls(peek) {
+		_ = cconn.SetReadDeadline(time.Time{})
 		// todo: http, ws
 		transfer(log, conn, cconn)
 		cconn.Close()
@@ -398,6 +428,9 @@ func (e *entry) httpsDialLazyAttack(res http.ResponseWriter, req *http.Request, 
 		return
 	}
 
+	if timeout := proxy.Opts.ConnectTimeout; timeout > 0 {
+		_ = cconn.SetReadDeadline(time.Now().Add(timeout))
+	}
 	peek, err := cconn.(*wrapClientConn).Peek(3)
 	if err != nil {
 		cconn.Close()
@@ -406,6 +439,7 @@ func (e *entry) httpsDialLazyAttack(res http.ResponseWriter, req *http.Request, 
 	}
 
 	if !helper.IsTls(peek) {
+		_ = cconn.SetReadDeadline(time.Time{})
 		// todo: http, ws
 		conn, err := proxy.attacker.httpsDial(req.Context(), req)
 		if err != nil {

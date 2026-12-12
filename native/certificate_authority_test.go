@@ -80,7 +80,7 @@ func (store *memoryRootKeyStore) Delete(generation string) error {
 	return nil
 }
 
-func prepareTestCaptureRoot(t *testing.T, authority *CertificateAuthority) *CertificateIdentity {
+func prepareTestCaptureRoot(t testing.TB, authority *CertificateAuthority) *CertificateIdentity {
 	t.Helper()
 	status, err := authority.Prepare()
 	if err != nil {
@@ -92,7 +92,7 @@ func prepareTestCaptureRoot(t *testing.T, authority *CertificateAuthority) *Cert
 	return status.Pending
 }
 
-func activateTestCaptureRoot(t *testing.T, authority *CertificateAuthority, identity *CertificateIdentity) *x509.Certificate {
+func activateTestCaptureRoot(t testing.TB, authority *CertificateAuthority, identity *CertificateIdentity) *x509.Certificate {
 	t.Helper()
 	status, err := authority.Activate(identity.Generation, strings.ToUpper(identity.Fingerprint))
 	if err != nil {
@@ -108,7 +108,7 @@ func activateTestCaptureRoot(t *testing.T, authority *CertificateAuthority, iden
 	return issuer.GetRootCA()
 }
 
-func installTestCaptureRoot(t *testing.T) *x509.Certificate {
+func installTestCaptureRoot(t testing.TB) *x509.Certificate {
 	t.Helper()
 	authority := NewCertificateAuthority(t.TempDir(), newMemoryRootKeyStore())
 	root := activateTestCaptureRoot(t, authority, prepareTestCaptureRoot(t, authority))

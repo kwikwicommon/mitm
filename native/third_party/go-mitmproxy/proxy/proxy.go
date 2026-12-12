@@ -15,6 +15,10 @@ import (
 )
 
 type Options struct {
+	// RoundTrip terminates the downstream protocol independently of the upstream.
+	RoundTrip           func(*http.Request) (*http.Response, error)
+	ServeUpgrade        http.HandlerFunc
+	ConnectTimeout      time.Duration
 	Debug               int
 	Addr                string
 	StreamLargeBodies   int64 // 当请求或响应体大于此字节时，转为 stream 模式

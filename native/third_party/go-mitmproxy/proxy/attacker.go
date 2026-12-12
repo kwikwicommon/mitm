@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lqqyt2423/go-mitmproxy/cert"
 	"github.com/lqqyt2423/go-mitmproxy/internal/helper"
@@ -105,6 +106,7 @@ func newAttacker(proxy *Proxy) (*attacker, error) {
 	}
 	a.h2Server = &http2.Server{
 		MaxConcurrentStreams: streams,
+		IdleTimeout:          proxy.Opts.IdleTimeout,
 		NewWriteScheduler:    func() http2.WriteScheduler { return http2.NewPriorityWriteScheduler(nil) },
 	}
 
@@ -124,9 +126,10 @@ func (a *attacker) start() error {
 }
 
 func (a *attacker) serveConn(clientTlsConn *tls.Conn, connCtx *ConnContext) {
+	_ = clientTlsConn.SetReadDeadline(time.Time{})
 	connCtx.ClientConn.NegotiatedProtocol = clientTlsConn.ConnectionState().NegotiatedProtocol
 
-	if connCtx.ClientConn.NegotiatedProtocol == "h2" && connCtx.ServerConn != nil {
+	if connCtx.ClientConn.NegotiatedProtocol == "h2" && a.proxy.Opts.RoundTrip == nil && connCtx.ServerConn != nil {
 		connCtx.ServerConn.client = &http.Client{
 			Transport: &http2.Transport{
 				DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
@@ -140,13 +143,27 @@ func (a *attacker) serveConn(clientTlsConn *tls.Conn, connCtx *ConnContext) {
 			},
 		}
 
+	}
+	if connCtx.ClientConn.NegotiatedProtocol == "h2" {
 		ctx := context.WithValue(context.Background(), connContextKey, connCtx)
 		ctx, cancel := context.WithCancel(ctx)
+		if wrapped, ok := connCtx.ClientConn.Conn.(*wrapClientConn); ok {
+			go func() {
+				select {
+				case <-wrapped.closeChan:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+		}
 		go func() {
-			<-connCtx.ClientConn.Conn.(*wrapClientConn).closeChan
-			cancel()
-		}()
-		go func() {
+			defer cancel()
+			defer clientTlsConn.Close()
+			defer func() {
+				if recover() != nil {
+					log.Error("HTTP/2 connection worker stopped unexpectedly")
+				}
+			}()
 			a.h2Server.ServeConn(clientTlsConn, &http2.ServeConnOpts{
 				Context:    ctx,
 				Handler:    a,
@@ -169,13 +186,21 @@ func (a *attacker) ServeHTTP(res http.ResponseWriter, req *http.Request) {
 	if req.URL.Host == "" {
 		req.URL.Host = req.Host
 	}
-	if strings.EqualFold(req.Header.Get("Connection"), "Upgrade") && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
-		// wss
-		defaultWebSocket.wss(res, req, a.proxy)
-		return
+	if !a.handleUpgrade(res, req) {
+		a.attack(res, req)
 	}
+}
 
-	a.attack(res, req)
+func (a *attacker) handleUpgrade(res http.ResponseWriter, req *http.Request) bool {
+	if !strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	if a.proxy.Opts.ServeUpgrade != nil {
+		a.proxy.Opts.ServeUpgrade(res, req)
+	} else {
+		defaultWebSocket.wss(res, req, a.proxy)
+	}
+	return true
 }
 
 func (a *attacker) initHttpDialFn(req *http.Request) {
@@ -419,7 +444,8 @@ func (a *attacker) httpsLazyAttack(ctx context.Context, cconn net.Conn, req *htt
 			return &tls.Config{
 				SessionTicketsDisabled: true,
 				Certificates:           []tls.Certificate{*c},
-				NextProtos:             []string{"http/1.1"}, // only support http/1.1
+				NextProtos:             a.clientProtocols(),
+				MinVersion:             tls.VersionTLS12,
 			}, nil
 		},
 	})
@@ -433,8 +459,17 @@ func (a *attacker) httpsLazyAttack(ctx context.Context, cconn net.Conn, req *htt
 	}
 
 	// will go to attacker.ServeHTTP
-	a.initHttpsDialFn(req)
+	if a.proxy.Opts.RoundTrip == nil {
+		a.initHttpsDialFn(req)
+	}
 	a.serveConn(clientTlsConn, connCtx)
+}
+
+func (a *attacker) clientProtocols() []string {
+	if a.proxy.Opts.RoundTrip != nil {
+		return []string{"h2", "http/1.1"}
+	}
+	return []string{"http/1.1"}
 }
 
 func interceptCertificateName(hello *tls.ClientHelloInfo, target string) string {
@@ -452,7 +487,6 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 
 	log := log.WithFields(log.Fields{
 		"in":     "Proxy.attacker.attack",
-		"url":    req.URL,
 		"method": req.Method,
 	})
 
@@ -467,8 +501,10 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 		if response.close {
 			res.Header().Add("Connection", "close")
 		}
+		declared := make(map[string]bool, len(response.Trailer))
 		for name := range response.Trailer {
 			res.Header().Add("Trailer", name)
+			declared[name] = true
 		}
 		if len(response.Trailer) > 0 {
 			res.Header().Del("Content-Length")
@@ -476,6 +512,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 		res.WriteHeader(response.StatusCode)
 
 		if body != nil {
+			_ = http.NewResponseController(res).Flush()
 			_, err := io.Copy(streamFlushWriter{res}, body)
 			if err != nil {
 				logErr(log, err)
@@ -497,6 +534,9 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 			}
 		}
 		for name, values := range response.Trailer {
+			if !declared[name] {
+				name = http.TrailerPrefix + name
+			}
 			res.Header()[name] = append([]string(nil), values...)
 		}
 	}
@@ -507,7 +547,8 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 			if err == http.ErrAbortHandler {
 				panic(err)
 			}
-			log.Warnf("Recovered: %v\n", err)
+			log.Warn("Proxy request aborted after an unexpected worker failure")
+			panic(http.ErrAbortHandler)
 		}
 	}()
 
@@ -541,7 +582,9 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 
 	// Read request body
 	var reqBody io.Reader = req.Body
-	if !f.Stream {
+	if !f.Stream && f.Request.Body != nil {
+		reqBody = bytes.NewReader(f.Request.Body)
+	} else if !f.Stream {
 		reqBuf, r, err := helper.ReaderToBuffer(req.Body, proxy.Opts.StreamLargeBodies)
 		reqBody = r
 		if err != nil {
@@ -593,8 +636,13 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	if f.Stream {
+		proxyReq.ContentLength = req.ContentLength
+	}
 	var proxyRes *http.Response
-	if useSeparateClient {
+	if proxy.Opts.RoundTrip != nil {
+		proxyRes, err = proxy.Opts.RoundTrip(proxyReq)
+	} else if useSeparateClient {
 		proxyRes, err = a.client.Do(proxyReq)
 	} else {
 		if f.ConnContext.ServerConn == nil && f.ConnContext.dialFn != nil {
@@ -653,6 +701,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 			log.Warnf("response body size >= %v\n", proxy.Opts.StreamLargeBodies)
 			f.Stream = true
 		} else {
+			resBody = nil
 			f.Response.Body = resBuf
 
 			// trigger addon event Response

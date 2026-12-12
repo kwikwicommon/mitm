@@ -76,6 +76,27 @@ func TestGatewayDomainActionsForHTTPAndSOCKS(t *testing.T) {
 		_, _ = io.WriteString(w, "via-upstream")
 	}))
 	defer forward.Close()
+	observed := &callbackRecorder{}
+	paused := make(chan callbackEvent, 4)
+	SetRequestInterceptionEnabled(false)
+	SetRuntimeEventSink(func(id int64, kind, payload string) bool {
+		if kind == "request" || kind == "request_observe" {
+			request := &RequestData{}
+			if err := json.Unmarshal([]byte(payload), request); err != nil {
+				t.Errorf("unmarshal request: %v", err)
+			}
+			event := callbackEvent{ID: id, Type: kind, Request: request}
+			observed.add(event)
+			if request.SourceProvenance["gatewayPause"] == true {
+				paused <- event
+				return true
+			}
+		}
+		if kind == "request" || kind == "response" {
+			ResumeRequest(id, `{"type":"continue"}`)
+		}
+		return true
+	})
 	port := reservePort(t)
 	if err := StartProxyServer(port); err != nil {
 		t.Fatal(err)
@@ -91,25 +112,6 @@ func TestGatewayDomainActionsForHTTPAndSOCKS(t *testing.T) {
 		runtimeProxyGateway.http3Transport = nil
 	}
 	runtimeProxyGateway.mu.Unlock()
-	observed := &callbackRecorder{}
-	paused := make(chan callbackEvent, 4)
-	SetDartCallback(func(id int64, kind, payload string) {
-		if kind == "request" || kind == "request_observe" {
-			request := &RequestData{}
-			if err := json.Unmarshal([]byte(payload), request); err != nil {
-				t.Errorf("unmarshal request: %v", err)
-			}
-			event := callbackEvent{ID: id, Type: kind, Request: request}
-			observed.add(event)
-			if request.SourceProvenance["gatewayPause"] == true {
-				paused <- event
-				return
-			}
-		}
-		if kind == "request" || kind == "response" {
-			ResumeRequest(id, `{"type":"continue"}`)
-		}
-	})
 	SetRequestInterceptionEnabled(false)
 	address := net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
 	proxyURL, _ := url.Parse("http://" + address)

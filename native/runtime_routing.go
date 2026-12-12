@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -166,7 +165,7 @@ func routeReverseProxyRequest(req *http.Request, localEntryOnly bool) *http.Requ
 		if !rule.PreserveHost {
 			rewritten.Host = targetURL.Host
 		}
-		log.Printf("[PROXY] applied reverse proxy rule %s: %s -> %s", rule.ID, req.URL.String(), rewritten.URL.String())
+		debugProxy("[PROXY] applied reverse proxy rule %s", rule.ID)
 		return rewritten
 	}
 
@@ -279,7 +278,7 @@ func (m *portForwardListenerManager) reload(rules []PortForwardRule) error {
 	}
 	for key, listener := range newListeners {
 		m.listeners[key] = listener
-		go m.serveForwardListener(key, listener)
+		safeGo("port-forward-listener", func() { m.serveForwardListener(key, listener) }, func() { _ = listener.Close() })
 	}
 
 	return nil
@@ -303,7 +302,8 @@ func (m *portForwardListenerManager) serveForwardListener(key string, listener n
 			return
 		}
 
-		go func(conn net.Conn) {
+		safeGo("port-forward-client", func() {
+			conn := clientConn
 			policyPublishMu.Lock()
 			remoteAddress := m.remoteAddressForRule(key)
 			engine := engineForContext(nil)
@@ -321,7 +321,7 @@ func (m *portForwardListenerManager) serveForwardListener(key string, listener n
 				return
 			}
 			transferBidirectional(conn, targetConn)
-		}(clientConn)
+		}, func() { _ = clientConn.Close() })
 	}
 }
 

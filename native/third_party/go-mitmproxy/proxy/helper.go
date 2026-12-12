@@ -41,8 +41,17 @@ func transfer(log *log.Entry, server, client io.ReadWriteCloser) {
 	done := make(chan struct{})
 	defer close(done)
 
-	errChan := make(chan error)
+	errChan := make(chan error, 2)
+	recoverTransfer := func() {
+		if recover() != nil {
+			log.Error("Tunnel copy worker failed")
+			_ = server.Close()
+			_ = client.Close()
+			errChan <- io.ErrUnexpectedEOF
+		}
+	}
 	go func() {
+		defer recoverTransfer()
 		_, err := io.Copy(server, client)
 		log.Debugln("client copy end", err)
 		client.Close()
@@ -54,6 +63,7 @@ func transfer(log *log.Entry, server, client io.ReadWriteCloser) {
 		}
 	}()
 	go func() {
+		defer recoverTransfer()
 		_, err := io.Copy(client, server)
 		log.Debugln("server copy end", err)
 		server.Close()

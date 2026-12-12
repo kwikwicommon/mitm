@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/quic-go/quic-go/http3"
 )
@@ -28,7 +27,6 @@ func (pool *policyTransportPool) acquire(base *http.Transport, quic *http3.Trans
 	entry := pool.entries[base]
 	if entry == nil {
 		entry = &policyTransports{http: base.Clone()}
-		entry.http.IdleConnTimeout = 30 * time.Second
 		if quic != nil {
 			entry.http3 = &http3.Transport{
 				TLSClientConfig: quic.TLSClientConfig.Clone(),

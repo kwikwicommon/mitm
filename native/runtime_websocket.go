@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -73,15 +72,48 @@ type WebSocketFrameData struct {
 	Text           string    `json:"text,omitempty"`
 	Dropped        bool      `json:"dropped"`
 	Injected       bool      `json:"injected,omitempty"`
+	CaptureLimitReached bool `json:"captureLimitReached,omitempty"`
 }
 
 type webSocketFramePolicyState struct {
-	frameCount        int
-	payloadBytes      int64
 	fragmentedMessage bool
 }
 
+// Both directions share a single capture budget. The transport remains usable
+// when recording stops, including for a frame larger than the memory limit.
+type webSocketCaptureBudget struct {
+	mu      sync.Mutex
+	frames  int
+	bytes   uint64
+	stopped bool
+}
+
+func (b *webSocketCaptureBudget) reserve(ctx context.Context, id int64, direction string, size uint64) bool {
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return false
+	}
+	if size <= uint64(webSocketFrameLimit()) && b.frames < maxWebSocketSessionFrameCount && size <= maxWebSocketSessionPayloadBytes-b.bytes {
+		b.frames++
+		b.bytes += size
+		b.mu.Unlock()
+		return true
+	}
+	b.stopped = true
+	b.mu.Unlock()
+	if id != 0 {
+		messageID := nextNativeStreamMessageID()
+		emitNativePolicyEventForConsumer(runtimeEventConsumerFromContext(ctx), messageID, "websocket_frame", WebSocketFrameData{
+			MessageID: messageID, RequestID: id, Timestamp: time.Now(), Direction: direction,
+			Opcode: -1, OpcodeName: "captureLimitReached", Fin: true, CaptureLimitReached: true,
+		})
+	}
+	return false
+}
+
 type webSocketConnectionHandle struct {
+	budget          webSocketCaptureBudget
 	requestID       int64
 	ctx             context.Context
 	host            string
@@ -99,7 +131,7 @@ func SetWebSocketFrameRules(rulesJSON string) error {
 	webSocketFrameRulesMu.Lock()
 	webSocketFrameRules = rules
 	webSocketFrameRulesMu.Unlock()
-	log.Printf("[PROXY] loaded %d WebSocket frame rule(s)", len(rules))
+	debugProxy("[PROXY] loaded %d WebSocket frame rule(s)", len(rules))
 	return nil
 }
 
@@ -189,6 +221,7 @@ func (g *runtimeGateway) serveWebSocketUpgrade(
 	if err != nil {
 		return err
 	}
+	_ = upstreamConn.SetDeadline(time.Now().Add(runtimeGatewayDialTimeout))
 	if err := upstreamReq.Write(upstreamConn); err != nil {
 		_ = upstreamConn.Close()
 		return err
@@ -202,18 +235,9 @@ func (g *runtimeGateway) serveWebSocketUpgrade(
 	}
 
 	if response.StatusCode == http.StatusSwitchingProtocols {
+		_ = upstreamConn.SetDeadline(time.Time{})
 		response.Header.Del("Sec-WebSocket-Extensions")
-		if response.Proto != "" {
-			response.Header.Set(forcesniffUpstreamProtocolHeader, response.Proto)
-		}
-		if tlsState != nil {
-			if encoded := encodeTLSInfoMetadata(extractTLSInfo(tlsState)); encoded != "" {
-				response.Header.Set(forcesniffUpstreamTLSInfoHeader, encoded)
-			}
-		}
 	}
-	setResponseTrafficPolicyHeader(response.Header, trace)
-
 	writer := bufio.NewWriter(conn)
 	if err := response.Write(writer); err != nil {
 		_ = response.Body.Close()
@@ -307,7 +331,18 @@ func proxyWebSocketFrames(
 		defer webSocketConnections.Delete(requestID)
 	}
 
-	go func() {
+	// Both pumps may be blocked in Read when the owning session is cancelled.
+	// Closing the endpoints is the cancellation signal for those socket reads.
+	closeSockets := sync.OnceFunc(func() {
+		_ = clientWriter.Close()
+		_ = upstreamWriter.Close()
+		_ = clientReader.Close()
+		_ = upstreamReader.Close()
+	})
+	stopClose := context.AfterFunc(ctx, guardedWorker("websocket-cancel", closeSockets, nil))
+	defer stopClose()
+	failed := func() { errChan <- io.ErrUnexpectedEOF }
+	safeGo("websocket-upload", func() {
 		errChan <- forwardWebSocketFrames(
 			ctx,
 			clientReader,
@@ -317,9 +352,10 @@ func proxyWebSocketFrames(
 			true,
 			&handle.upstreamWriteMu,
 			host,
+			&handle.budget,
 		)
-	}()
-	go func() {
+	}, failed)
+	safeGo("websocket-download", func() {
 		errChan <- forwardWebSocketFrames(
 			ctx,
 			upstreamReader,
@@ -329,13 +365,13 @@ func proxyWebSocketFrames(
 			false,
 			&handle.clientWriteMu,
 			host,
+			&handle.budget,
 		)
-	}()
+	}, failed)
 
 	err := <-errChan
 	cancel()
-	_ = clientWriter.Close()
-	_ = upstreamWriter.Close()
+	closeSockets()
 	secondErr := <-errChan
 	if err == nil {
 		err = secondErr
@@ -352,10 +388,12 @@ func forwardWebSocketFrames(
 	maskOutgoing bool,
 	writeMu *sync.Mutex,
 	host string,
+	budget *webSocketCaptureBudget,
 ) error {
 	policyState := &webSocketFramePolicyState{}
 	for {
-		frame, err := readWebSocketFrame(reader)
+		var prefix bytes.Buffer
+		frame, length, err := readWebSocketHeader(io.TeeReader(reader, &prefix))
 		if err != nil {
 			if err == io.EOF {
 				return nil
@@ -364,7 +402,21 @@ func forwardWebSocketFrames(
 		}
 
 		if err := policyState.validateAndRecordFrame(direction, frame); err != nil {
-			log.Printf("[PROXY] closing WebSocket proxy for %s: %v", direction, err)
+			debugProxy("[PROXY] closing WebSocket proxy for %s: %v", direction, err)
+			return err
+		}
+		if !budget.reserve(ctx, requestID, direction, length) {
+			// The incoming masking direction is already correct. Forward the
+			// original header, mask and payload without allocating the frame.
+			if err := relayWebSocketFrame(writer, writeMu, &prefix, reader, int64(length)); err != nil {
+				return err
+			}
+			if frame.opcode == 0x8 {
+				return nil
+			}
+			continue
+		}
+		if err := readWebSocketPayload(reader, &frame, length); err != nil {
 			return err
 		}
 		dropFrame, applyErr := applyWebSocketFrameRulesWithContext(ctx, host, direction, &frame)
@@ -443,11 +495,11 @@ func SendWebSocketMessage(requestID int64, direction string, opcode int, payload
 
 	payload, err := base64.StdEncoding.DecodeString(payloadBase64)
 	if err != nil {
-		log.Printf("[PROXY] failed to decode WebSocket console payload: %v", err)
+		debugProxy("[PROXY] failed to decode WebSocket console payload: %v", err)
 		return false
 	}
 	if len(payload) > webSocketFrameLimit() {
-		log.Printf(
+		debugProxy(
 			"[PROXY] rejected WebSocket console payload %d bytes above %d byte limit",
 			len(payload),
 			webSocketFrameLimit(),
@@ -474,24 +526,27 @@ func SendWebSocketMessage(requestID int64, direction string, opcode int, payload
 		payload: payload,
 	}
 
+	if !handle.budget.reserve(handle.ctx, requestID, direction, uint64(len(payload))) {
+		return false
+	}
 	if err := applyWebSocketThrottle(direction, len(frame.payload), handle.host); err != nil {
 		if errors.Is(err, errThrottlePacketLoss) {
 			emitWebSocketFrame(nextNativeStreamMessageID(), requestID, direction, frame, true, true, false, handle.ctx)
 			return true
 		}
-		log.Printf("[PROXY] failed to apply WebSocket console throttle: %v", err)
+		debugProxy("[PROXY] failed to apply WebSocket console throttle: %v", err)
 		return false
 	}
 
 	switch direction {
 	case webSocketDirectionClientToServer:
 		if err := writeWebSocketFrameLocked(handle.upstreamWriter, &handle.upstreamWriteMu, frame, true); err != nil {
-			log.Printf("[PROXY] failed to inject WebSocket client frame: %v", err)
+			debugProxy("[PROXY] failed to inject WebSocket client frame: %v", err)
 			return false
 		}
 	case webSocketDirectionServerToClient:
 		if err := writeWebSocketFrameLocked(handle.clientWriter, &handle.clientWriteMu, frame, false); err != nil {
-			log.Printf("[PROXY] failed to inject WebSocket server frame: %v", err)
+			debugProxy("[PROXY] failed to inject WebSocket server frame: %v", err)
 			return false
 		}
 	}
@@ -546,16 +601,16 @@ func applyWebSocketFrameRulesWithContext(ctx context.Context, host, direction st
 			frame.matchedRules = append(frame.matchedRules, rule.ID)
 		}
 		if rule.Drop {
-			log.Printf("[PROXY] dropped WebSocket frame by rule %s (%s)", rule.ID, direction)
+			debugProxy("[PROXY] dropped WebSocket frame by rule %s (%s)", rule.ID, direction)
 			return true, nil
 		}
 		if len(rewritten) > webSocketFrameLimit() {
-			log.Printf("[PROXY] skipped oversized WebSocket frame rewrite for rule %s", rule.ID)
+			debugProxy("[PROXY] skipped oversized WebSocket frame rewrite for rule %s", rule.ID)
 			continue
 		}
 		if rewritten != payloadText {
 			frame.payload = []byte(rewritten)
-			log.Printf("[PROXY] rewrote WebSocket frame by rule %s (%s)", rule.ID, direction)
+			debugProxy("[PROXY] rewrote WebSocket frame by rule %s (%s)", rule.ID, direction)
 		}
 	}
 
@@ -569,30 +624,17 @@ func (s *webSocketFramePolicyState) validateAndRecordFrame(direction string, fra
 	if err := s.validateFragmentSequence(frame); err != nil {
 		return err
 	}
-	if len(frame.payload) > webSocketFrameLimit() {
-		return fmt.Errorf(
-			"WebSocket frame payload %d exceeds %d bytes",
-			len(frame.payload),
-			webSocketFrameLimit(),
-		)
-	}
-	s.frameCount++
-	if s.frameCount > maxWebSocketSessionFrameCount {
-		return fmt.Errorf(
-			"WebSocket session frame count %d exceeds %d",
-			s.frameCount,
-			maxWebSocketSessionFrameCount,
-		)
-	}
-	s.payloadBytes += int64(len(frame.payload))
-	if s.payloadBytes > maxWebSocketSessionPayloadBytes {
-		return fmt.Errorf(
-			"WebSocket session payload %d exceeds %d bytes",
-			s.payloadBytes,
-			maxWebSocketSessionPayloadBytes,
-		)
-	}
 	return nil
+}
+
+func relayWebSocketFrame(dst io.Writer, mu *sync.Mutex, prefix *bytes.Buffer, source io.Reader, size int64) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := prefix.WriteTo(dst); err != nil {
+		return err
+	}
+	_, err := io.CopyN(dst, source, size)
+	return err
 }
 
 func validateWebSocketFrameDirection(direction string, frame webSocketFrame) error {
@@ -787,7 +829,7 @@ func emitWebSocketFrame(
 
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
-		log.Printf("[PROXY] failed to encode WebSocket frame: %v", err)
+		debugProxy("[PROXY] failed to encode WebSocket frame: %v", err)
 		return Action{Type: "continue"}
 	}
 	if !allowInterception || !isRequestInterceptionEnabled() || dropped {
@@ -905,10 +947,10 @@ func serverNameForAddress(address string) string {
 	return address
 }
 
-func readWebSocketFrame(reader io.Reader) (webSocketFrame, error) {
+func readWebSocketHeader(reader io.Reader) (webSocketFrame, uint64, error) {
 	var header [2]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
-		return webSocketFrame{}, err
+		return webSocketFrame{}, 0, err
 	}
 
 	frame := webSocketFrame{
@@ -923,50 +965,57 @@ func readWebSocketFrame(reader io.Reader) (webSocketFrame, error) {
 	case 126:
 		var extended uint16
 		if err := binary.Read(reader, binary.BigEndian, &extended); err != nil {
-			return webSocketFrame{}, err
+			return webSocketFrame{}, 0, err
 		}
 		payloadLength = uint64(extended)
 		if payloadLength < 126 {
-			return webSocketFrame{}, fmt.Errorf("WebSocket frame uses non-minimal 16-bit payload length")
+			return webSocketFrame{}, 0, fmt.Errorf("WebSocket frame uses non-minimal 16-bit payload length")
 		}
 	case 127:
 		var extended uint64
 		if err := binary.Read(reader, binary.BigEndian, &extended); err != nil {
-			return webSocketFrame{}, err
+			return webSocketFrame{}, 0, err
 		}
 		payloadLength = extended
 		if payloadLength < 0x10000 {
-			return webSocketFrame{}, fmt.Errorf("WebSocket frame uses non-minimal 64-bit payload length")
+			return webSocketFrame{}, 0, fmt.Errorf("WebSocket frame uses non-minimal 64-bit payload length")
 		}
 		if payloadLength&(1<<63) != 0 {
-			return webSocketFrame{}, fmt.Errorf("WebSocket frame payload length uses reserved high bit")
+			return webSocketFrame{}, 0, fmt.Errorf("WebSocket frame payload length uses reserved high bit")
 		}
 	}
 	if err := validateWebSocketFrameHeader(frame, payloadLength); err != nil {
-		return webSocketFrame{}, err
+		return webSocketFrame{}, 0, err
 	}
-	if payloadLength > uint64(webSocketFrameLimit()) {
-		return webSocketFrame{}, fmt.Errorf(
-			"WebSocket frame payload %d exceeds %d bytes",
-			payloadLength,
-			webSocketFrameLimit(),
-		)
-	}
-
 	if frame.masked {
 		if _, err := io.ReadFull(reader, frame.maskKey[:]); err != nil {
-			return webSocketFrame{}, err
+			return webSocketFrame{}, 0, err
 		}
 	}
+	return frame, payloadLength, nil
+}
 
-	frame.payload = make([]byte, payloadLength)
+func readWebSocketPayload(reader io.Reader, frame *webSocketFrame, length uint64) error {
+	if length > uint64(webSocketFrameLimit()) {
+		return fmt.Errorf("WebSocket frame exceeds the capture limit")
+	}
+	frame.payload = make([]byte, length)
 	if _, err := io.ReadFull(reader, frame.payload); err != nil {
-		return webSocketFrame{}, err
+		return err
 	}
 	if frame.masked {
 		applyWebSocketMask(frame.payload, frame.maskKey)
 	}
-	return frame, nil
+	return nil
+}
+
+func readWebSocketFrame(reader io.Reader) (webSocketFrame, error) {
+	frame, length, err := readWebSocketHeader(reader)
+	if err != nil {
+		return webSocketFrame{}, err
+	}
+	err = readWebSocketPayload(reader, &frame, length)
+	return frame, err
 }
 
 func writeWebSocketFrame(writer io.Writer, frame webSocketFrame, mask bool) error {

@@ -413,7 +413,7 @@ func assertHTTPResponse(t *testing.T, response *http.Response, wantStatus int, w
 	}
 }
 
-func reservePort(t *testing.T) int {
+func reservePort(t testing.TB) int {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

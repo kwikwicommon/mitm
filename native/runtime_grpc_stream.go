@@ -14,11 +14,22 @@ import (
 
 func (a *ForceSniffAddon) Requestheaders(f *proxy.Flow) {
 	a.recordMobileTunnelSource(f)
-	if f.Request == nil || !isStreamingGRPCHeader(f.Request.Header) {
+	if f.Request == nil || f.Request.URL == nil || f.Request.Method == http.MethodConnect {
 		return
 	}
-	f.Stream = true
-	a.Request(f)
+	a.beginRequest(f)
+	if f.Response != nil {
+		return
+	}
+	limit := int64(streamLargeBodiesThresholdBytes)
+	if a.standalone {
+		limit = mobileBodyPreviewBytes
+	}
+	length := resolveRequestContentLength(f.Request)
+	f.Stream = isStreamingGRPCHeader(f.Request.Header) || length < 0 || length >= limit
+	if f.Stream || length == 0 {
+		a.Request(f)
+	}
 }
 
 func (a *ForceSniffAddon) Responseheaders(f *proxy.Flow) {
@@ -30,7 +41,10 @@ func (a *ForceSniffAddon) Responseheaders(f *proxy.Flow) {
 		if failure := takeUpstreamFailure(f.Response, meta.reqID); failure != nil {
 			meta.upstreamFailure = failure
 		}
+		// Upload streaming and response buffering are independent decisions.
+		f.Stream = !needsBufferedResponse(meta, f.Response)
 	} else {
+		f.Stream = true
 		clearUpstreamFailureHeader(f.Response.Header)
 		clearUpstreamFailureHeader(f.Response.Trailer)
 	}
@@ -40,9 +54,41 @@ func (a *ForceSniffAddon) Responseheaders(f *proxy.Flow) {
 	if isStreamingGRPCHeader(f.Response.Header) || isSSEResponse(f.Response.Header) {
 		f.Stream = true
 	}
-	if f.Stream || resolveResponseContentLength(f.Response) >= streamLargeBodiesThresholdBytes {
+	if resolveResponseContentLength(f.Response) >= streamLargeBodiesThresholdBytes {
+		f.Stream = true
+	}
+	if f.Stream {
 		a.emitStreamingResponseHeaders(f)
 	}
+}
+
+func needsBufferedResponse(meta *flowMetadata, resp *proxy.Response) bool {
+	if isStreamingGRPCHeader(resp.Header) || isSSEResponse(resp.Header) {
+		return false
+	}
+	if isGRPCHeader(resp.Header) || responseBodyOpsAllowed(meta, resp) {
+		return true
+	}
+	program := meta.program
+	if program == nil {
+		return meta.consumer.available() && isRequestInterceptionEnabled()
+	}
+	return responseCandidateNeedsBuffer(program, meta.policyRequest, meta.reqID, resp.StatusCode, resp.Header)
+}
+
+func responseCandidateNeedsBuffer(program *publishedPolicy, input policyRequestSnapshot, id int64, status int, header http.Header) bool {
+	if !program.responseRules || status < 200 || isSSEResponse(header) || isStreamingGRPCHeader(header) {
+		return false
+	}
+	snapshot := responsePolicyView(input, ResponseData{
+		RequestID: id, StatusCode: status, HeaderEntries: headersToEntries(header),
+	}, nil, false)
+	result, err := program.evaluate(map[string]any{
+		"phase": "responseCandidate", "ruleAssets": program.config.RuleAssets, "request": snapshot.request,
+		"requestTextComplete": snapshot.requestTextComplete, "responseTextComplete": false,
+	})
+	needsBuffer, ok := result["needsBuffer"].(bool)
+	return err != nil || !ok || needsBuffer
 }
 
 func (a *ForceSniffAddon) emitStreamingResponseHeaders(f *proxy.Flow) {
@@ -51,22 +97,25 @@ func (a *ForceSniffAddon) emitStreamingResponseHeaders(f *proxy.Flow) {
 		return
 	}
 	meta := raw.(*flowMetadata)
-	if meta.streamHeadersEmitted || !meta.consumer.available() {
+	if meta.streamHeadersEmitted {
 		return
 	}
 	meta.streamHeadersEmitted = true
 	resp := f.Response
 	startedAt := time.Now()
-	preview := *resp
-	preview.Header = resp.Header.Clone()
-	protocol, tls, policy, timing := popResponseMetadata(&preview)
+	protocol, tls, policy, timing := popResponseMetadata(resp)
+	meta.upstreamProtocol, meta.upstreamTLS = protocol, tls
+	meta.upstreamPolicy, meta.upstreamTiming = policy, timing
+	if !meta.consumer.available() {
+		return
+	}
 	if protocol == "" {
 		protocol = meta.proto
 	}
 	payload, _ := json.Marshal(ResponseData{
 		RequestID:        meta.reqID,
 		StatusCode:       resp.StatusCode,
-		HeaderEntries:    headersToEntries(preview.Header),
+		HeaderEntries:    headersToEntries(resp.Header),
 		ProtocolVersion:  protocol,
 		TLSInfo:          tls,
 		TrafficPolicy:    policy,
@@ -80,7 +129,7 @@ func (a *ForceSniffAddon) emitStreamingResponseHeaders(f *proxy.Flow) {
 }
 
 func (a *ForceSniffAddon) StreamRequestModifier(f *proxy.Flow, body io.Reader) io.Reader {
-	if !f.Stream || f.Request == nil || !isStreamingGRPCHeader(f.Request.Header) {
+	if !f.Stream || f.Request == nil || body == nil || body == http.NoBody {
 		return body
 	}
 	raw, ok := a.flowMeta.Load(f.Id)
@@ -91,16 +140,32 @@ func (a *ForceSniffAddon) StreamRequestModifier(f *proxy.Flow, body io.Reader) i
 	if !meta.consumer.available() {
 		return body
 	}
-	service, method := parseGRPCPath(f.Request.URL.Path)
-	observer := &grpcIncrementalCapture{
-		consumer:  meta.consumer,
-		requestID: meta.reqID,
-		direction: webSocketDirectionClientToServer,
-		service:   service,
-		method:    method,
-		encoding:  f.Request.Header.Get("grpc-encoding"),
+	var observer *grpcIncrementalCapture
+	if isStreamingGRPCHeader(f.Request.Header) {
+		service, method := parseGRPCPath(f.Request.URL.Path)
+		observer = &grpcIncrementalCapture{
+			consumer:  meta.consumer,
+			requestID: meta.reqID,
+			direction: webSocketDirectionClientToServer,
+			service:   service,
+			method:    method,
+			encoding:  f.Request.Header.Get("grpc-encoding"),
+		}
 	}
-	return &grpcStreamReader{source: body, capture: observer}
+	preview := &http3BodyPreview{limit: int64(capturePreviewLimit())}
+	data := meta.requestData
+	data.RequestStreaming = false
+	if meta.program != nil {
+		data.PolicyRevision = meta.program.Revision
+	}
+	declared := resolveRequestContentLength(f.Request)
+	reader := &grpcStreamReader{source: body, capture: observer, preview: preview, onDone: func(total int64, err error) {
+		data.BodyBase64, data.BodySize, data.BodyTruncated = meta.consumer.preview(preview.body, total)
+		data.BodyTruncated = data.BodyTruncated || (err != nil && total != declared) || (declared > total)
+		emitNativePolicyEventForConsumer(meta.consumer, meta.reqID, "request_observe", data, preview.body)
+	}}
+	f.OnDone(func() { reader.finish(io.ErrUnexpectedEOF) })
+	return reader
 }
 
 func (a *ForceSniffAddon) StreamResponseModifier(f *proxy.Flow, body io.Reader) io.Reader {
@@ -109,6 +174,7 @@ func (a *ForceSniffAddon) StreamResponseModifier(f *proxy.Flow, body io.Reader) 
 	}
 	raw, ok := a.flowMeta.Load(f.Id)
 	if !ok {
+		popResponseMetadata(f.Response)
 		return body
 	}
 	meta := raw.(*flowMetadata)
@@ -124,55 +190,84 @@ func (a *ForceSniffAddon) StreamResponseModifier(f *proxy.Flow, body io.Reader) 
 			encoding:  f.Response.Header.Get("grpc-encoding"),
 		}
 	}
-	preview := &http3BodyPreview{limit: int64(capturePreviewLimit())}
-	return &grpcStreamReader{source: body, capture: capture, preview: preview, onDone: func(total int64, err error) {
+	preview := newStreamingBodyCapture(meta.consumer, resolveResponseContentLength(f.Response))
+	if meta.isSSE || isSSEResponse(f.Response.Header) || capture != nil {
+		preview.allowed = false
+	}
+	reader := &grpcStreamReader{source: body, capture: capture, preview: preview, onDone: func(total int64, err error) {
+		defer preview.release()
 		meta.streamResponseSize = total
 		meta.streamResponseIncomplete = err != nil
 		original := f.Response.Body
-		f.Response.Body = preview.body
+		meta.streamBody = preview.complete(err)
+		f.Response.Body = preview.preview.body
 		a.Response(f)
 		f.Response.Body = original
 	}}
+	// The downstream writer can fail before the next upstream Read.
+	f.OnDone(func() { reader.finish(io.ErrUnexpectedEOF) })
+	return reader
 }
 
 type grpcStreamReader struct {
 	source  io.Reader
 	capture *grpcIncrementalCapture
-	preview *http3BodyPreview
+	preview io.Writer
 	total   int64
-	once    sync.Once
+	mu      sync.Mutex
+	ended   bool
 	onDone  func(int64, error)
 }
 
 func (r *grpcStreamReader) Read(p []byte) (int, error) {
+	// Close may interrupt a blocked upload. Never hold the capture mutex
+	// while reading the transport or dispatching a terminal event.
 	n, err := r.source.Read(p)
 	if n > 0 {
-		r.total += int64(n)
-		if r.capture != nil {
-			r.capture.consume(p[:n])
-		}
-		if r.preview != nil {
-			r.preview.Write(p[:n])
-		}
+		r.record(p[:n])
 	}
 	if err != nil {
-		r.once.Do(func() {
-			if r.capture != nil {
-				r.capture.finish()
-			}
-			captureErr := err
-			if err == io.EOF {
-				captureErr = nil
-			}
-			if r.onDone != nil {
-				r.onDone(r.total, captureErr)
-			}
-		})
+		r.finish(err)
 	}
 	return n, err
 }
 
+func (r *grpcStreamReader) record(chunk []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ended {
+		return
+	}
+	r.total += int64(len(chunk))
+	if r.capture != nil {
+		r.capture.consume(chunk)
+	}
+	if r.preview != nil {
+		_, _ = r.preview.Write(chunk)
+	}
+}
+
+func (r *grpcStreamReader) finish(err error) {
+	r.mu.Lock()
+	if r.ended {
+		r.mu.Unlock()
+		return
+	}
+	r.ended = true
+	r.mu.Unlock()
+	if r.capture != nil {
+		r.capture.finish()
+	}
+	if err == io.EOF {
+		err = nil
+	}
+	if r.onDone != nil {
+		r.onDone(r.total, err)
+	}
+}
+
 func (r *grpcStreamReader) Close() error {
+	defer r.finish(io.ErrUnexpectedEOF)
 	if closer, ok := r.source.(io.Closer); ok {
 		return closer.Close()
 	}

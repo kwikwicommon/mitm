@@ -45,12 +45,14 @@ class ProxyRuntimeEventBatch {
     required this.events,
     required this.dropped,
     required this.hasMore,
+    this.commit,
   });
 
   final int generation;
   final List<Map<String, dynamic>> events;
   final int dropped;
   final bool hasMore;
+  final Future<void> Function()? commit;
 }
 
 class ProxyRuntimeCommandException implements Exception {

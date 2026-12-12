@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'src/ai_run_bridge.dart';
 import 'src/mobile_tunnel_bridge.dart';
 import 'src/proxy_runtime_core.dart';
@@ -30,6 +32,8 @@ class ProxyPlugin {
     return MobileTunnelBridge(_runtimeCore.transport);
   }
 
+  static bool get hasEventLanes => _runtimeCore.hasEventLanes;
+
   static bool get isSupported => _runtimeCore.isSupported;
 
   static ProxyPluginAvailability get availability => _runtimeCore.availability;
@@ -53,7 +57,7 @@ class ProxyPlugin {
   }
 
   static void registerCallback(
-    void Function(int id, String type, Map<String, dynamic> payload) callback,
+    FutureOr<void> Function(int id, String type, Map<String, dynamic> payload) callback,
   ) {
     _runtimeCore.registerCallback(callback);
   }

@@ -199,3 +199,33 @@ func resetPublishedPolicyForTest(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishedResponseCandidateControlsBothIngressPaths(t *testing.T) {
+	request := RequestData{ID: 87, Method: "GET", URL: "https://fixture.test/download"}
+	input := requestPolicyView(request, nil)
+	header := http.Header{"Content-Type": {"application/x-ndjson"}}
+	for _, match := range []bool{false, true} {
+		program := &publishedPolicy{responseRules: true,
+			evaluate: func(args map[string]any) (map[string]any, error) {
+				if args["phase"] == "responseCandidate" {
+					return map[string]any{"needsBuffer": match}, nil
+				}
+				return map[string]any{"responseAction": map[string]any{
+					"type": "modify", "headers": map[string]string{"X-Rule": "applied"},
+				}}, nil
+			},
+		}
+		meta := &flowMetadata{reqID: request.ID, policyRequest: input, program: program}
+		if needsBufferedResponse(meta, &proxy.Response{StatusCode: 200, Header: header}) != match {
+			t.Fatalf("unexpected TCP response buffering, candidate=%v", match)
+		}
+		req, _ := http.NewRequest(request.Method, request.URL, nil)
+		res := &http.Response{StatusCode: 200, Header: header.Clone(), ContentLength: -1, Body: http.NoBody}
+		if _, err := preparePublishedHTTP3Response(req, request.ID, input, res, program); err != nil {
+			t.Fatal(err)
+		}
+		if (res.Header.Get("X-Rule") == "applied") != match {
+			t.Fatalf("unexpected HTTP/3 response mutation, candidate=%v", match)
+		}
+	}
+}

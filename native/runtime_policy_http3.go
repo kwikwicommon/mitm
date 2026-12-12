@@ -9,6 +9,7 @@ import (
 )
 
 type http3PolicyEvent struct {
+	streamBody *CapturedStreamBody
 	data    policyEventMetadata
 	observe func(ResponseData, []byte) policyEventMetadata
 }
@@ -16,9 +17,8 @@ type http3PolicyEvent struct {
 func preparePublishedHTTP3Response(req *http.Request, requestID int64, input policyRequestSnapshot, response *http.Response, program *publishedPolicy) (policyEventMetadata, error) {
 	consumer := runtimeEventConsumerFromContext(req.Context())
 	event := policyEventMetadata{PolicyRevision: program.Revision}
-	mutable := program.responseRules && response.StatusCode >= 200 &&
-		!isSSEResponse(response.Header) && response.ContentLength >= 0 &&
-		response.ContentLength <= int64(capturePreviewLimit())
+	mutable := response.ContentLength <= int64(capturePreviewLimit()) &&
+		responseCandidateNeedsBuffer(program, input, requestID, response.StatusCode, response.Header)
 	if !mutable {
 		return event, nil
 	}

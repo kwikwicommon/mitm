@@ -83,6 +83,13 @@ func policyForRequest(id int64) *publishedPolicy {
 // PublishPolicy validates one complete activation before exposing it to new
 // flows. Existing flows retain the program they captured at ingress.
 func PublishPolicy(raw string, evaluate ApplicationPolicyEvaluator) (PolicyActivation, error) {
+	if evaluate == nil {
+		return PolicyActivation{}, fmt.Errorf("missing proxy policy evaluator")
+	}
+	return PublishCompiledPolicy(raw, func(map[string]any) ApplicationPolicyEvaluator { return evaluate })
+}
+
+func PublishCompiledPolicy(raw string, compile func(map[string]any) ApplicationPolicyEvaluator) (PolicyActivation, error) {
 	var config publishedPolicyConfig
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -93,7 +100,7 @@ func PublishPolicy(raw string, evaluate ApplicationPolicyEvaluator) (PolicyActiv
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return PolicyActivation{}, fmt.Errorf("invalid trailing data in proxy policy")
 	}
-	if config.SchemaVersion != 1 || config.RuleAssets == nil || evaluate == nil {
+	if config.SchemaVersion != 1 || config.RuleAssets == nil || compile == nil {
 		return PolicyActivation{}, fmt.Errorf("proxy policy requires schema version 1 and rule assets")
 	}
 	if config.BreakpointTimeoutMS == 0 {
@@ -125,6 +132,10 @@ func PublishPolicy(raw string, evaluate ApplicationPolicyEvaluator) (PolicyActiv
 		return PolicyActivation{}, err
 	}
 	delete(config.RuleAssets, "exportedAt")
+	evaluate := compile(config.RuleAssets)
+	if evaluate == nil {
+		return PolicyActivation{}, fmt.Errorf("could not compile proxy policy")
+	}
 	policyPublishMu.Lock()
 	defer policyPublishMu.Unlock()
 	return activatePolicy(config, evaluate)

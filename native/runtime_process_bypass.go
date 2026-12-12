@@ -84,12 +84,25 @@ func resetProcessNameCache() {
 
 // primeProcessCache records the owning process as soon as the proxy accepts
 // the socket. Short-lived tools such as curl can exit before a later lookup.
+var processWorkers = make(chan struct{}, 2)
+
 func primeProcessCache(addr net.Addr) {
+	processBypass.mu.RLock()
+	targeted := processBypass.targeted
+	processBypass.mu.RUnlock()
+	if !targeted { return }
 	port := portOfAddr(addr)
 	if port <= 0 {
 		return
 	}
-	go captureProcessPort(port)
+	select {
+	case processWorkers <- struct{}{}:
+		safeGo("process-owner", func() {
+			defer func() { <-processWorkers }()
+			captureProcessPort(port)
+		}, nil)
+	default:
+	}
 }
 
 func captureProcessPort(port int) {

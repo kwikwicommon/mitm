@@ -50,19 +50,21 @@ func startMobileHTTP3Source(deviceID string) (*mobileHTTP3Source, error) {
 	mobileHTTP3Sources.nextID++
 	source := &mobileHTTP3Source{ID: mobileHTTP3Sources.nextID, Address: packet.LocalAddr().String(), conn: packet, owner: http3State.server}
 	source.server = &http3.Server{
-		TLSConfig: http3State.server.TLSConfig.Clone(),
+		TLSConfig:      http3State.server.TLSConfig.Clone(),
+		QUICConfig:     inboundQUICConfig(),
+		MaxHeaderBytes: 32 << 10,
 		Handler:   bindHTTP3Handler(http3State.consumer),
 		ConnContext: func(ctx context.Context, connection *quic.Conn) context.Context {
 			return context.WithValue(trackHTTP3Connection(ctx, connection), mobileHTTP3DeviceKey{}, deviceID)
 		},
 	}
 	mobileHTTP3Sources.sessions[source.ID] = source
-	go func() {
+	safeGo("mobile-http3", func() {
+		defer stopMobileHTTP3Source(source.ID)
 		if err := source.server.Serve(packet); err != nil && !isHTTP3Closed(err) {
 			log.Printf("[PROXY] mobile HTTP/3 source stopped: %v", err)
 		}
-		stopMobileHTTP3Source(source.ID)
-	}()
+	}, nil)
 	return source, nil
 }
 

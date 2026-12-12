@@ -115,6 +115,7 @@ type Flow struct {
 	Stream            bool
 	UseSeparateClient bool // use separate http client to send http request
 	done              chan struct{}
+	cleanup           []func()
 }
 
 func newFlow() *Flow {
@@ -128,8 +129,18 @@ func (f *Flow) Done() <-chan struct{} {
 	return f.done
 }
 
+// OnDone is registered by the request handler and runs even on early failures.
+func (f *Flow) OnDone(cleanup func()) {
+	f.cleanup = append(f.cleanup, cleanup)
+}
+
 func (f *Flow) finish() {
 	close(f.done)
+	// A failing addon must not prevent earlier registrations from releasing
+	// request metadata or resources.
+	for _, release := range f.cleanup {
+		defer release()
+	}
 }
 
 func (f *Flow) MarshalJSON() ([]byte, error) {

@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"log"
 	"net"
 	"reflect"
 	"sort"
@@ -684,7 +683,7 @@ func installInboundClientHelloTap(conn net.Conn) {
 	if spliceClientHelloTap(conn) {
 		return
 	}
-	log.Printf("[PROXY] client hello tap was not installed on %T", conn)
+	debugProxy("[PROXY] client hello tap was not installed on %T", conn)
 }
 
 func spliceClientHelloTap(conn net.Conn) bool {

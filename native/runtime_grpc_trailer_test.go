@@ -36,21 +36,10 @@ func TestHTTP2GRPCTrailersReachClientAndCapture(t *testing.T) {
 			upstream.EnableHTTP2 = true
 			upstream.StartTLS()
 			defer upstream.Close()
-			port := reservePort(t)
-			if err := StartProxyServer(port); err != nil {
-				t.Fatal(err)
-			}
-			defer StopProxyServer()
-			runtimeProxyGateway.mu.Lock()
-			runtimeProxyGateway.httpTransport.CloseIdleConnections()
-			runtimeProxyGateway.httpTransport = upstream.Client().Transport.(*http.Transport).Clone()
-			runtimeProxyGateway.http3Transport.Close()
-			runtimeProxyGateway.http3Transport = nil
-			runtimeProxyGateway.mu.Unlock()
-			SetRequestInterceptionEnabled(false)
 			events := make(chan GRPCMetadataData, 8)
 			responses := make(chan ResponseData, 8)
-			SetDartCallback(func(_ int64, kind, payload string) {
+			SetRequestInterceptionEnabled(false)
+			SetRuntimeEventSink(func(_ int64, kind, payload string) bool {
 				if kind == "grpc_trailer" {
 					var event GRPCMetadataData
 					if json.Unmarshal([]byte(payload), &event) == nil {
@@ -63,14 +52,33 @@ func TestHTTP2GRPCTrailersReachClientAndCapture(t *testing.T) {
 						responses <- event
 					}
 				}
+				return true
 			})
+			t.Cleanup(ClearRuntimeEventSink)
+			port := reservePort(t)
+			if err := StartProxyServer(port); err != nil {
+				t.Fatal(err)
+			}
+			defer StopProxyServer()
+			runtimeProxyGateway.mu.Lock()
+			runtimeProxyGateway.httpTransport.CloseIdleConnections()
+			runtimeProxyGateway.httpTransport = upstream.Client().Transport.(*http.Transport).Clone()
+			if runtimeProxyGateway.http3Transport != nil {
+				_ = runtimeProxyGateway.http3Transport.Close()
+				runtimeProxyGateway.http3Transport = nil
+			}
+			runtimeProxyGateway.mu.Unlock()
+			SetRequestInterceptionEnabled(false)
 			proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
-			transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			transport := &http.Transport{ForceAttemptHTTP2: true, Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 			response, err := client.Post(upstream.URL+"/demo.Service/Get", "application/grpc", bytes.NewReader([]byte{0, 0, 0, 0, 2, 8, 1}))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if response.ProtoMajor != 2 || response.TLS == nil || response.TLS.NegotiatedProtocol != "h2" {
+				t.Fatalf("client negotiated %s", response.Proto)
 			}
 			body, err := io.ReadAll(response.Body)
 			response.Body.Close()
@@ -105,7 +113,6 @@ func TestHTTP2GRPCTrailersReachClientAndCapture(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("missing response capture")
 			}
-			ClearDartCallback()
 		})
 	}
 }
@@ -156,12 +163,14 @@ func TestProxyGRPCFullDuplexBeforeRequestEOF(t *testing.T) {
 			runtimeProxyGateway.mu.Lock()
 			runtimeProxyGateway.httpTransport.CloseIdleConnections()
 			runtimeProxyGateway.httpTransport = upstream.Client().Transport.(*http.Transport).Clone()
-			runtimeProxyGateway.http3Transport.Close()
-			runtimeProxyGateway.http3Transport = nil
+			if runtimeProxyGateway.http3Transport != nil {
+				_ = runtimeProxyGateway.http3Transport.Close()
+				runtimeProxyGateway.http3Transport = nil
+			}
 			runtimeProxyGateway.mu.Unlock()
 			SetRequestInterceptionEnabled(false)
 			proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
-			transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			transport := &http.Transport{ForceAttemptHTTP2: true, Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 			source, sink := io.Pipe()

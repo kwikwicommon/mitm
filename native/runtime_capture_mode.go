@@ -137,7 +137,7 @@ func captureModeStateJSON() string {
 	sources := len(mobileHTTP3Sources.sessions)
 	mobileHTTP3Sources.Unlock()
 	captureModes.mu.Lock()
-	state := map[string]any{"http3Listening": listening, "port": captureModes.port, "mobileHttp3Sources": sources}
+	state := map[string]any{"workerPanics": workerPanics.Load(), "http3Listening": listening, "port": captureModes.port, "mobileHttp3Sources": sources}
 	captureModes.mu.Unlock()
 	encoded, _ := json.Marshal(state)
 	return string(encoded)

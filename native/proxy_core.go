@@ -30,7 +30,12 @@ type RuntimeEventSink func(id int64, kind string, payload string) bool
 // it observes the event's bounded preview.
 type RuntimeBodyEventSink func(id int64, kind string, payload string, capturedBody []byte) bool
 
+// RuntimeStreamEventSink retains the stream body only on successful enqueue.
+type RuntimeStreamEventSink func(id int64, kind string, payload []byte, body *CapturedStreamBody) bool
+
 type runtimeEventConsumer struct {
+	streamSink RuntimeStreamEventSink
+	binary bool
 	sink   RuntimeBodyEventSink
 	active sync.WaitGroup
 }
@@ -140,6 +145,7 @@ type RequestData struct {
 	BodySize            int                           `json:"bodySize"`
 	BodyTruncated       bool                          `json:"bodyTruncated"`
 	RequestBodyReadOnly bool                          `json:"requestBodyReadOnly,omitempty"`
+	RequestStreaming    bool                          `json:"requestStreaming"`
 	ContentEncoding     string                        `json:"contentEncoding,omitempty"`
 	Timestamp           time.Time                     `json:"timestamp"`
 	Host                string                        `json:"host"`
@@ -157,6 +163,7 @@ type RequestData struct {
 
 type ResponseData struct {
 	policyEventMetadata
+	streamBody *CapturedStreamBody
 	ResponseMutable      bool                          `json:"responseMutable"`
 	ResponseBodyWritable bool                          `json:"responseBodyWritable"`
 	RequestID            int64                         `json:"requestId"`
@@ -202,12 +209,20 @@ func SetRuntimeEventSink(sink RuntimeEventSink) {
 		SetRuntimeBodyEventSink(nil)
 		return
 	}
-	SetRuntimeBodyEventSink(func(id int64, kind, payload string, _ []byte) bool {
+	setEventSink(func(id int64, kind, payload string, _ []byte) bool {
 		return sink(id, kind, payload)
-	})
+	}, false, nil)
 }
 
 func SetRuntimeBodyEventSink(sink RuntimeBodyEventSink) {
+	setEventSink(sink, true, nil)
+}
+
+func SetRuntimeCaptureEventSink(sink RuntimeBodyEventSink, streams RuntimeStreamEventSink) {
+	setEventSink(sink, true, streams)
+}
+
+func setEventSink(sink RuntimeBodyEventSink, binary bool, streams RuntimeStreamEventSink) {
 	eventSinkUpdateMu.Lock()
 	defer eventSinkUpdateMu.Unlock()
 
@@ -227,7 +242,7 @@ func SetRuntimeBodyEventSink(sink RuntimeBodyEventSink) {
 	}
 	if sink != nil {
 		eventSinkMu.Lock()
-		eventSink = &runtimeEventConsumer{sink: sink}
+		eventSink = &runtimeEventConsumer{sink: sink, binary: binary, streamSink: streams}
 		eventSinkMu.Unlock()
 	}
 }
@@ -288,16 +303,28 @@ func (consumer *runtimeEventConsumer) dispatchBody(id int64, kind, payload strin
 	return consumer.sink(id, kind, payload, body)
 }
 
+func (consumer *runtimeEventConsumer) dispatchStream(id int64, kind string, payload []byte, body *CapturedStreamBody) bool {
+	eventSinkMu.RLock()
+	if consumer == nil || consumer != eventSink || consumer.streamSink == nil {
+		eventSinkMu.RUnlock()
+		return false
+	}
+	consumer.active.Add(1)
+	eventSinkMu.RUnlock()
+	defer consumer.active.Done()
+	return consumer.streamSink(id, kind, payload, body)
+}
+
 func SetRequestInterceptionEnabled(enabled bool) {
 	requestInterceptionMu.Lock()
 	requestInterceptionEnabled = enabled
 	requestInterceptionMu.Unlock()
-	log.Printf("[PROXY] Request interception enabled: %t", enabled)
+	debugProxy("[PROXY] Request interception enabled: %t", enabled)
 	if !enabled {
 		releasePublishedBreakpoints("stopped")
 		released := releaseAllPendingRequests(Action{Type: "continue"})
 		if released > 0 {
-			log.Printf("[PROXY] Released %d pending request(s) after disabling interception", released)
+			debugProxy("[PROXY] Released %d pending request(s) after disabling interception", released)
 		}
 	}
 }
@@ -416,6 +443,19 @@ func maxPlatformInt() int64 {
 	return int64(^uint(0) >> 1)
 }
 
+const (
+	ExternalBodyThreshold = 32 << 10
+	InlineBodyPreview     = 4 << 10
+)
+
+func (consumer *runtimeEventConsumer) preview(body []byte, contentLength int64) (string, int, bool) {
+	if consumer != nil && consumer.binary && len(body) >= ExternalBodyThreshold {
+		size, incomplete := resolveBodySize(body, contentLength)
+		return base64.StdEncoding.EncodeToString(body[:InlineBodyPreview]), size, incomplete || len(body) > capturePreviewLimit()
+	}
+	return captureBodyPreview(body, contentLength)
+}
+
 func captureBodyPreview(rawBody []byte, contentLength int64) (string, int, bool) {
 	bodySize, bodyTruncated := resolveBodySize(rawBody, contentLength)
 	preview := rawBody
@@ -465,7 +505,7 @@ func resolveActionBody(action Action) []byte {
 	if action.BodyBase64 != "" {
 		decoded, err := base64.StdEncoding.DecodeString(action.BodyBase64)
 		if err != nil {
-			log.Printf("[PROXY] bodyBase64 decode failed: %v", err)
+			debugProxy("[PROXY] bodyBase64 decode failed: %v", err)
 			return []byte(action.Body)
 		}
 		return decoded
@@ -520,7 +560,7 @@ func replaceBodyOp(body []byte, op BodyOp) ([]byte, bool) {
 	if op.Regex {
 		expression, err := regexp.Compile(op.Find)
 		if err != nil {
-			log.Printf("[PROXY] skipping body replace with invalid regex %q: %v", op.Find, err)
+			debugProxy("[PROXY] skipping body replace with invalid regex %q: %v", op.Find, err)
 			return body, false
 		}
 		return []byte(expression.ReplaceAllString(string(body), op.Replace)), true
@@ -650,7 +690,7 @@ func (a rawHTTPRequestAdapter) body() []byte {
 	data, err := io.ReadAll(a.req.Body)
 	_ = a.req.Body.Close()
 	if err != nil {
-		log.Printf("[PROXY] failed to read request body for rewrite: %v", err)
+		debugProxy("[PROXY] failed to read request body for rewrite: %v", err)
 	}
 	return data
 }
@@ -685,7 +725,7 @@ func applyModifyActionToRequest(req requestAdapter, action Action) {
 			req.setURL(u)
 			req.syncHost()
 		} else {
-			log.Printf("[PROXY] invalid action URL %q: %v", action.URL, err)
+			debugProxy("[PROXY] invalid action URL")
 		}
 	}
 	removeActionHeaders(req.header(), action.RemoveHeaders)
@@ -702,54 +742,12 @@ func applyModifyActionToRequest(req requestAdapter, action Action) {
 	req.syncHost()
 }
 
-func gatewayDeferredAction(action Action) Action {
-	deferred := action
-	deferred.Body = ""
-	deferred.BodyBase64 = ""
-	deferred.ReplaceBody = false
-	deferred.BodyOps = nil
-	deferred.StatusCode = 0
-	deferred.DelayMs = 0
-	if hasActionBody(action) {
-		if len(deferred.Headers) > 0 {
-			headers := make(map[string]string, len(deferred.Headers))
-			for name, value := range deferred.Headers {
-				if strings.EqualFold(name, "Content-Length") {
-					continue
-				}
-				headers[name] = value
-			}
-			deferred.Headers = headers
-		}
-		if len(deferred.HeaderValues) > 0 {
-			headers := make(map[string][]string, len(deferred.HeaderValues))
-			for name, values := range deferred.HeaderValues {
-				if !strings.EqualFold(name, "Content-Length") {
-					headers[name] = values
-				}
-			}
-			deferred.HeaderValues = headers
-		}
-		if len(deferred.RemoveHeaders) > 0 {
-			removeHeaders := make([]string, 0, len(deferred.RemoveHeaders))
-			for _, name := range deferred.RemoveHeaders {
-				if strings.EqualFold(name, "Content-Length") {
-					continue
-				}
-				removeHeaders = append(removeHeaders, name)
-			}
-			deferred.RemoveHeaders = removeHeaders
-		}
-	}
-	return deferred
-}
-
 func normalizeMockStatusCode(statusCode int) int {
 	if statusCode == 0 {
 		return http.StatusOK
 	}
 	if statusCode < 100 || statusCode > 599 {
-		log.Printf("[PROXY] invalid mock status code %d, using 200", statusCode)
+		debugProxy("[PROXY] invalid mock status code %d, using 200", statusCode)
 		return http.StatusOK
 	}
 	return statusCode
@@ -812,6 +810,14 @@ type ForceSniffAddon struct {
 }
 
 type flowMetadata struct {
+	streamBody               *CapturedStreamBody
+	requestData              RequestData
+	gatewayRule              gatewayDomainRule
+	requestDispatched        bool
+	upstreamProtocol         string
+	upstreamTLS              *TLSInfo
+	upstreamPolicy           *TrafficPolicyExecutionResult
+	upstreamTiming           *RequestTiming
 	consumer                 *runtimeEventConsumer
 	reqID                    int64
 	startTime                time.Time
@@ -829,8 +835,9 @@ type flowMetadata struct {
 	upstreamFailure          *upstreamFailureEvidence
 }
 
-// Request is called after the full request has been read.
-func (a *ForceSniffAddon) Request(f *proxy.Flow) {
+// beginRequest snapshots the active policy before reading any body bytes.
+func (a *ForceSniffAddon) beginRequest(f *proxy.Flow) {
+	stripForceSniffRequestHeaders(f.Request.Header)
 	startTime := time.Now()
 	reqID := nextNativeEventID()
 
@@ -853,7 +860,7 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 	if !a.standalone && f.ConnContext != nil && f.ConnContext.ClientConn != nil && f.ConnContext.ClientConn.Conn != nil {
 		remoteAddr := f.ConnContext.ClientConn.Conn.RemoteAddr().String()
 		if !clientAllowed(remoteAddr) {
-			log.Printf("[PROXY] rejected client %s because LAN access is not authorized", remoteAddr)
+			debugProxy("[PROXY] rejected client %s because LAN access is not authorized", remoteAddr)
 			f.Response = &proxy.Response{
 				StatusCode: http.StatusForbidden,
 				Header:     http.Header{"Content-Type": []string{"text/plain"}},
@@ -863,7 +870,7 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 		}
 	}
 
-	log.Printf("[PROXY] received request: %s %s (Proto: %s)", req.Method, reqURL, req.Proto)
+	debugProxy("[PROXY] request %s %s", req.Method, req.Proto)
 
 	// Detect request protocol features.
 	isWS := isWebSocketUpgrade(req.Header)
@@ -871,10 +878,10 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 	protoVersion := req.Proto // Actual negotiated version such as HTTP/1.1 or HTTP/2.0.
 
 	if isWS {
-		log.Printf("[PROXY] detected WebSocket upgrade request: %s", reqURL)
+		debugProxy("[PROXY] WebSocket upgrade request")
 	}
 	if isSSE {
-		log.Printf("[PROXY] detected SSE request: %s", reqURL)
+		debugProxy("[PROXY] SSE request")
 	}
 
 	sourceProvenance := flowRequestSourceProvenance(req, flowClientConn(f))
@@ -909,12 +916,16 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 		proto:            protoVersion,
 		sourceProvenance: sourceProvenance,
 	}
+	meta.gatewayRule = gatewayRule
 	a.flowMeta.Store(f.Id, meta)
+	f.OnDone(func() {
+		a.flowMeta.Delete(f.Id)
+		policyByRequest.Delete(reqID)
+	})
 
 	// Capture request headers preserving duplicates.
 	headerEntries := headersToEntries(req.Header)
 
-	bodyBase64, bodySize, bodyTruncated := captureBodyPreview(req.Body, resolveRequestContentLength(req))
 	contentEncoding := req.Header.Get("Content-Encoding")
 	clientAddress := ""
 	clientPort := 0
@@ -922,15 +933,11 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 		clientAddress, clientPort = resolveClientAddress(f.ConnContext.ClientConn.Conn)
 	}
 
-	requestData := RequestData{
+	meta.requestData = RequestData{
 		ID:                  reqID,
 		Method:              req.Method,
 		URL:                 reqURL,
 		HeaderEntries:       headerEntries,
-		BodyBase64:          bodyBase64,
-		BodySize:            bodySize,
-		BodyTruncated:       bodyTruncated,
-		RequestBodyReadOnly: f.Stream && isGRPCHeader(req.Header),
 		ContentEncoding:     contentEncoding,
 		Timestamp:           startTime,
 		Host:                req.URL.Host,
@@ -944,7 +951,36 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 		ClientPort:          clientPort,
 		SourceProvenance:    sourceProvenance,
 	}
-	req.Header.Set(forcesniffRequestIDHeader, fmt.Sprintf("%d", reqID))
+}
+
+func (a *ForceSniffAddon) Request(f *proxy.Flow) {
+	raw, ok := a.flowMeta.Load(f.Id)
+	if !ok && f.Done() == nil {
+		// Standalone flows may be provided without the fork's header callback.
+		a.beginRequest(f)
+		raw, ok = a.flowMeta.Load(f.Id)
+	}
+	if !ok {
+		return
+	}
+	meta := raw.(*flowMetadata)
+	if meta.requestDispatched {
+		return
+	}
+	meta.requestDispatched = true
+	consumer, reqID, program := meta.consumer, meta.reqID, meta.program
+	req, gatewayRule := f.Request, meta.gatewayRule
+	gatewayAction := gatewayRule.Action
+	ctx := withRuntimeEventConsumer(proxyRequestContext(req), consumer)
+	policyContext := contextWithPolicy(ctx, program)
+	requestData := meta.requestData
+	requestData.RequestBodyReadOnly = f.Stream
+	if raw := req.Raw(); f.Stream && raw != nil && raw.Body != nil && raw.Body != http.NoBody {
+		requestData.RequestStreaming = true
+	}
+	requestData.BodyBase64, requestData.BodySize, requestData.BodyTruncated = consumer.preview(req.Body, resolveRequestContentLength(req))
+	meta.requestData = requestData
+	req.Header.Set(forcesniffRequestIDHeader, strconv.FormatInt(reqID, 10))
 	emitGRPCRequestStreamEvents(consumer, reqID, req.Header, req.URL.Path, req.Body)
 
 	var action Action
@@ -953,19 +989,17 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 			meta.policyRequest = requestPolicyView(requestData, req.Body)
 		}
 		policyByRequest.Store(reqID, program)
-		context.AfterFunc(policyContext, func() { policyByRequest.Delete(reqID) })
 		action = evaluatePublishedRequest(policyContext, program, requestData, meta.policyRequest, gatewayRule, req.Body)
 	} else if consumer.available() {
-		jsonBytes, _ := json.Marshal(requestData)
 		if !isRequestInterceptionEnabled() && gatewayAction != "pause" {
-			consumer.dispatch(reqID, "request_observe", string(jsonBytes))
+			emitNativePolicyEventForConsumer(consumer, reqID, "request_observe", requestData, req.Body)
 			return
 		}
 		ch := make(chan Action, 1)
 		if !consumer.registerPendingAction(reqID, ch) {
 			return
 		}
-		if !consumer.dispatch(reqID, "request", string(jsonBytes)) {
+		if !emitNativePolicyEventForConsumer(consumer, reqID, "request", requestData, req.Body) {
 			pendingRequests.Delete(reqID)
 			return
 		}
@@ -985,22 +1019,16 @@ func (a *ForceSniffAddon) Request(f *proxy.Flow) {
 		f.Response = buildMockResponseWithContext(policyContext, action)
 		return
 	case "modify":
-		if requestData.RequestBodyReadOnly && (hasActionBody(action) || len(action.BodyOps) > 0) {
-			f.Response = &proxy.Response{StatusCode: http.StatusNotImplemented, Header: http.Header{"Content-Type": {"text/plain"}}, Body: []byte("Body editing is unavailable for a streaming gRPC request; header controls remain available.")}
+		if requestData.RequestBodyReadOnly && (hasActionBody(action) || len(selectBodyOps(action.BodyOps, "request")) > 0) {
+			f.Response = &proxy.Response{StatusCode: http.StatusNotImplemented, Header: http.Header{"Content-Type": {"text/plain"}}, Body: []byte("Body editing is unavailable for a streaming request; header controls remain available.")}
 			return
 		}
 		applyModifyActionToRequest(mitmRequestAdapter{req: f.Request}, action)
 		meta.responseBodyOps = selectBodyOps(action.BodyOps, "response")
-		a.flowMeta.Store(f.Id, meta)
-		if actionPayload, err := json.Marshal(gatewayDeferredAction(action)); err == nil {
-			f.Request.Header.Set(forcesniffRequestActionHeader, string(actionPayload))
-		}
 	}
 }
 
-// Response is called after the full response stage. Captured previews are
-// bounded, but large downloads, long polling, and unknown-length responses can
-// still delay this callback until go-mitmproxy completes response handling.
+// Response publishes the final observation after EOF or a terminal read error.
 func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	// Load the request metadata captured earlier for this flow.
 	metaVal, ok := a.flowMeta.LoadAndDelete(f.Id)
@@ -1014,7 +1042,7 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	if resp == nil {
 		return
 	}
-	if responseBodyOpsAllowed(meta, resp) {
+	if !f.Stream && responseBodyOpsAllowed(meta, resp) {
 		if resp.Header == nil {
 			resp.Header = make(http.Header)
 		}
@@ -1025,8 +1053,12 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 		meta.upstreamFailure = failure
 	}
 	upstreamProtoVersion, upstreamTLSInfo, trafficPolicy, timing := popResponseMetadata(resp)
+	if meta.streamHeadersEmitted {
+		upstreamProtoVersion, upstreamTLSInfo = meta.upstreamProtocol, meta.upstreamTLS
+		trafficPolicy, timing = meta.upstreamPolicy, meta.upstreamTiming
+	}
 
-	log.Printf("[PROXY] received response: %d %s", resp.StatusCode, f.Request.URL.String())
+	debugProxy("[PROXY] response %d", resp.StatusCode)
 
 	// Retain actual end-of-stream metadata without promoting wire trailers to headers.
 	capturedHeader := captureResponseHeaders(resp)
@@ -1038,20 +1070,20 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	if meta.streamResponseSize > contentLength {
 		contentLength = meta.streamResponseSize
 	}
-	responseBodyBase64, responseBodySize, responseBodyTruncated := captureBodyPreview(resp.Body, contentLength)
+	responseBodyBase64, responseBodySize, responseBodyTruncated := meta.consumer.preview(resp.Body, contentLength)
 	responseBodyTruncated = responseBodyTruncated || meta.streamResponseIncomplete
 	responseContentEncoding := resp.Header.Get("Content-Encoding")
 
 	// Detect SSE responses.
 	isSSEResp := isSSEResponse(resp.Header)
 	if isSSEResp {
-		log.Printf("[PROXY] detected SSE response: %s", f.Request.URL.String())
+		debugProxy("[PROXY] SSE response")
 	}
 
 	// Detect WebSocket upgrade responses.
 	isWSResp := resp.StatusCode == http.StatusSwitchingProtocols
 	if isWSResp {
-		log.Printf("[PROXY] detected WebSocket upgrade response (101): %s", f.Request.URL.String())
+		debugProxy("[PROXY] WebSocket upgrade response")
 	}
 
 	// Use the actual negotiated HTTP version when it is available.
@@ -1068,7 +1100,7 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 		if tlsState := f.ConnContext.ServerConn.TlsState(); tlsState != nil {
 			if tlsInfo == nil {
 				tlsInfo = extractTLSInfo(tlsState)
-				log.Printf("[PROXY] TLS details: %s, %s", tlsInfo.Protocol, tlsInfo.CipherSuite)
+				debugProxy("[PROXY] TLS details: %s, %s", tlsInfo.Protocol, tlsInfo.CipherSuite)
 			} else {
 				if tlsInfo.NegotiatedALPN == "" {
 					tlsInfo.NegotiatedALPN = tlsState.NegotiatedProtocol
@@ -1098,6 +1130,7 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	}
 
 	responseData := ResponseData{
+		streamBody:       meta.streamBody,
 		RequestID:        meta.reqID,
 		StatusCode:       resp.StatusCode,
 		HeaderEntries:    responseHeaderEntries,
@@ -1117,7 +1150,7 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	}
 	if !meta.streamMessagesEmitted {
 		emitGRPCResponseStreamEvents(meta.consumer, meta.reqID, resp.StatusCode, capturedHeader, resp.Body)
-	} else if len(resp.Trailer) > 0 {
+	} else if isStreamingGRPCHeader(resp.Header) && len(resp.Trailer) > 0 {
 		emitGRPCMetadata(meta.consumer, meta.reqID, "trailer", capturedHeader, resp.StatusCode, "", "", true)
 	}
 
@@ -1127,31 +1160,29 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 	}
 
 	if meta.consumer.available() {
-		jsonBytes, _ := json.Marshal(responseData)
 		if !isRequestInterceptionEnabled() || meta.streamMessagesEmitted {
 			messageType := "response"
 			if meta.streamMessagesEmitted {
 				messageType = "response_observe"
 			}
-			meta.consumer.dispatch(meta.reqID, messageType, string(jsonBytes))
+			emitNativePolicyEventForConsumer(meta.consumer, meta.reqID, messageType, responseData, resp.Body)
 			return
 		}
 
 		// Response runs before the buffered body is written to the client, so
 		// waiting here is what makes a conditional response breakpoint pause.
 		if f.Stream || isWSResp || resp.StatusCode < 200 {
-			meta.consumer.dispatch(meta.reqID, "response_observe", string(jsonBytes))
+			emitNativePolicyEventForConsumer(meta.consumer, meta.reqID, "response_observe", responseData, resp.Body)
 			return
 		}
 		bodyWritable := !responseBodyTruncated && f.Request.Method != http.MethodHead && resp.StatusCode != http.StatusPartialContent
 		responseData.ResponseMutable = true
 		responseData.ResponseBodyWritable = bodyWritable
-		jsonBytes, _ = json.Marshal(responseData)
 		ch := make(chan Action, 1)
 		if !meta.consumer.registerPendingAction(meta.reqID, ch) {
 			return
 		}
-		if !meta.consumer.dispatch(meta.reqID, "response", string(jsonBytes)) {
+		if !emitNativePolicyEventForConsumer(meta.consumer, meta.reqID, "response", responseData, resp.Body) {
 			pendingRequests.Delete(meta.reqID)
 			return
 		}
@@ -1183,8 +1214,7 @@ func (a *ForceSniffAddon) Response(f *proxy.Flow) {
 			}
 			responseData.SourceProvenance["responseOutcome"] = "aborted"
 		}
-		jsonBytes, _ = json.Marshal(responseData)
-		meta.consumer.dispatch(meta.reqID, "response_final", string(jsonBytes))
+		emitNativePolicyEventForConsumer(meta.consumer, meta.reqID, "response_final", responseData, resp.Body)
 		return
 	}
 }
@@ -1296,7 +1326,7 @@ func SetSSLBypass(domainsJSON string) error {
 	sslBypassMutex.Lock()
 	sslBypassList = normalizedDomains
 	sslBypassMutex.Unlock()
-	log.Printf("[PROXY] SSL bypass list updated: %v", normalizedDomains)
+	debugProxy("[PROXY] SSL bypass list updated: %v", normalizedDomains)
 	return nil
 }
 
@@ -1375,9 +1405,9 @@ func SetUpstreamProxy(proxyURL string) {
 	upstreamProxyURL = proxyURL
 	upstreamProxyMutex.Unlock()
 	if proxyURL != "" {
-		log.Printf("[PROXY] upstream proxy configured")
+		debugProxy("[PROXY] upstream proxy configured")
 	} else {
-		log.Printf("[PROXY] upstream proxy cleared")
+		debugProxy("[PROXY] upstream proxy cleared")
 	}
 }
 
@@ -1393,7 +1423,7 @@ func SetUpstreamProxyBypass(listJSON string) error {
 	upstreamProxyBypassMutex.Lock()
 	upstreamProxyBypassList = normalized
 	upstreamProxyBypassMutex.Unlock()
-	log.Printf("[PROXY] upstream proxy bypass list updated: %v", normalized)
+	debugProxy("[PROXY] upstream proxy bypass list updated: %v", normalized)
 	return nil
 }
 
@@ -1506,12 +1536,12 @@ func upstreamHostMatchesPattern(host, pattern string) bool {
 func ResumeRequest(id int64, actionJSON string) {
 	var action Action
 	if err := json.Unmarshal([]byte(actionJSON), &action); err != nil {
-		log.Printf("[PROXY] failed to parse Action JSON: %v", err)
+		debugProxy("[PROXY] failed to parse Action JSON: %v", err)
 		action = Action{Type: "continue"}
 	}
 
 	if !completePendingRequest(id, action) {
-		log.Printf("[PROXY] pending request ID not found: %d", id)
+		debugProxy("[PROXY] pending request ID not found: %d", id)
 	}
 }
 
@@ -1611,7 +1641,7 @@ func waitForPendingActionWithPreparation(ctx context.Context, id int64, ch <-cha
 			return Action{Type: "drop"}
 		case <-timer.C:
 			reason = "timeout"
-			log.Printf("[PROXY] timed out waiting for %s action: %s", description, fallback.Type)
+			debugProxy("[PROXY] timed out waiting for %s action: %s", description, fallback.Type)
 			return fallback
 		}
 	}
@@ -1689,7 +1719,7 @@ func setProxyListenPolicy(raw string) error {
 	listenPolicy = policy
 	if policy.AllowLan {
 		expiresAt, _ := time.Parse(time.RFC3339, policy.ExpiresAt)
-		listenPolicyTimer = time.AfterFunc(time.Until(expiresAt), closeUnauthorizedProxyClients)
+		listenPolicyTimer = time.AfterFunc(time.Until(expiresAt), guardedWorker("listen-policy-expiry", closeUnauthorizedProxyClients, nil))
 	}
 	listenPolicyMu.Unlock()
 	closeUnauthorizedProxyClients()
@@ -1697,6 +1727,7 @@ func setProxyListenPolicy(raw string) error {
 }
 
 func closeUnauthorizedProxyClients() {
+	closeUnauthorizedQUICClients()
 	proxyClientMu.Lock()
 	connections := make([]net.Conn, 0, len(proxyClientConnections))
 	for conn := range proxyClientConnections {
@@ -1805,16 +1836,27 @@ func StartProxyServer(port int) error {
 	}
 
 	consumer := captureRuntimeEventConsumer()
-	gatewayAddress, err := runtimeProxyGateway.start()
+	// HTTP uses the shared transport directly. Only opaque CONNECT and
+	// plaintext tunnel classification need a byte stream. Keep it private.
+	gateway := newBoundedIngress("forcesniff-tunnels", 1024, 4096)
+	gatewayAddress, err := runtimeProxyGateway.startWithListener(gateway, nil, false)
 	if err != nil {
 		return err
 	}
 
 	opts := &proxy.Options{
 		Addr:                listenAddress(port),
+		ReadHeaderTimeout:   10 * time.Second,
+		IdleTimeout:         30 * time.Second,
+		MaxHeaderBytes:      32 << 10,
 		StreamLargeBodies:   streamLargeBodiesThresholdBytes,
-		SslInsecure:         true,
 		Upstream:            gatewayAddress,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if network != "tcp" || address != mobileGatewayAuthority {
+				return nil, fmt.Errorf("invalid internal tunnel destination")
+			}
+			return gateway.dial(ctx)
+		},
 		AcceptOriginRequest: acceptLocalReverseProxyRequest,
 		RejectRequest: func(req *http.Request) bool {
 			return gatewayRuleWithPolicy(req.Context(), upstreamRequestHost(req)).Action == "block"
@@ -1831,10 +1873,11 @@ func StartProxyServer(port int) error {
 	// The explicit upstream proxy, if configured, is applied by the runtime gateway.
 	upstreamProxyMutex.RLock()
 	if upstreamProxyURL != "" {
-		log.Printf("[PROXY] runtime gateway will chain an explicit upstream proxy")
+		debugProxy("[PROXY] runtime gateway will chain an explicit upstream proxy")
 	}
 	upstreamProxyMutex.RUnlock()
 
+	runtimeProxyGateway.bindIngress(opts, consumer)
 	p, err := proxy.NewProxy(opts)
 	if err != nil {
 		runtimeProxyGateway.stop()
@@ -1862,14 +1905,17 @@ func StartProxyServer(port int) error {
 	mitmProxy = p
 
 	startupErr := make(chan error, 1)
-	go func() {
+	safeGo("proxy-server", func() {
 		if err := p.Start(); err != nil {
 			log.Printf("[PROXY] proxy server error: %v", err)
 			startupErr <- err
 			return
 		}
 		startupErr <- nil
-	}()
+	}, func() {
+		_ = p.Close()
+		startupErr <- fmt.Errorf("proxy server stopped unexpectedly")
+	})
 
 	if err := waitForProxyReady(port, startupErr); err != nil {
 		p.Close()
@@ -1878,7 +1924,7 @@ func StartProxyServer(port int) error {
 		return err
 	}
 
-	log.Printf("[PROXY] go-mitmproxy proxy server started on port %d (HTTP/2 supported)", port)
+	log.Printf("[PROXY] go-mitmproxy proxy server started on port %d (inbound TLS ALPN: h2, http/1.1)", port)
 	noteProxyListening(port, consumer)
 	return nil
 }
@@ -1946,11 +1992,21 @@ func StopProxyServer() {
 
 	released := releaseAllPendingRequests(Action{Type: "continue"})
 	if released > 0 {
-		log.Printf("[PROXY] Released %d pending request(s) during shutdown", released)
+		debugProxy("[PROXY] Released %d pending request(s) during shutdown", released)
 	}
 
 	if mitmProxy != nil {
 		mitmProxy.Close()
+		// Hijacked CONNECT and HTTP/2 sessions outlive http.Server.Close.
+		proxyClientMu.Lock()
+		clients := make([]net.Conn, 0, len(proxyClientConnections))
+		for conn := range proxyClientConnections {
+			clients = append(clients, conn)
+		}
+		proxyClientMu.Unlock()
+		for _, conn := range clients {
+			_ = conn.Close()
+		}
 		mitmProxy = nil
 		log.Printf("[PROXY] proxy server stopped")
 	}

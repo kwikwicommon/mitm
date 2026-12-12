@@ -112,6 +112,14 @@ func emitNativePolicyEventForConsumer(consumer *runtimeEventConsumer, id int64, 
 	if !consumer.available() {
 		return false
 	}
+	if data, ok := payload.(ResponseData); ok && data.streamBody != nil && data.streamBody.Size() == data.BodySize {
+		data.BodyTruncated = false
+		encoded, err := json.Marshal(data)
+		if err == nil && consumer.dispatchStream(id, kind, encoded, data.streamBody) {
+			return true
+		}
+		// The lane was full or retired. A bounded preview is still useful.
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return false
